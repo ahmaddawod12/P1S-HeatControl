@@ -27,15 +27,13 @@ typedef enum {
     HEAT_FAULT_RESTART_LOCKOUT,
 } heat_fault_t;
 
-/* Values 0 and 1 match the legacy saved heating toggle. */
 typedef enum {
     HEAT_MODE_OFF = 0,
-    HEAT_MODE_MANUAL = 1,
+    /* Saved before manual heat can start. */
+    HEAT_MODE_MANUAL_PENDING = 1,
     HEAT_MODE_MONITOR_WAITING = 2,
     HEAT_MODE_MONITOR_WATCHING = 3,
-    /* Durable before manual heat can start. Older images treat it as off. */
-    HEAT_MODE_MANUAL_PENDING = 4,
-    HEAT_MODE_LOCKOUT = 5,
+    HEAT_MODE_LOCKOUT = 4,
 } heat_mode_t;
 
 typedef struct {
@@ -55,7 +53,6 @@ typedef struct {
     heat_state_t state;
     heat_fault_t fault;
     bool enabled;
-    bool restore_pending; /* Legacy telemetry flag. */
     bool heater_on;
     bool fan_on;
     float target_c;
@@ -73,7 +70,6 @@ static inline app_status_t app_status_initial(void)
         .state = HEAT_STATE_BOOT,
         .fault = HEAT_FAULT_NONE,
         .enabled = false,
-        .restore_pending = false,
         .heater_on = false,
         .fan_on = false,
         .target_c = 60.0f,

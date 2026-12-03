@@ -6,19 +6,19 @@
 #include "nvs_flash.h"
 
 #define DEVICE_PARTITION "device_cfg"
-#define DEVICE_NAMESPACE "p1s_device"
-#define WIFI_LEGACY_BYTES 101U
-#define WIFI_BYTES (WIFI_LEGACY_BYTES + DEVICE_NAME_LEN)
-#define FIREBASE_V1_BYTES (4U + DEVICE_FIREBASE_DATABASE_BYTES + DEVICE_FIREBASE_UID_BYTES + DEVICE_FIREBASE_REFRESH_BYTES)
-#define FIREBASE_V2_BYTES (FIREBASE_V1_BYTES + 1U)
-#define FIREBASE_RECOVERY_FLAG_OFFSET (FIREBASE_V2_BYTES + DEVICE_FIREBASE_RECOVERY_KEY_BYTES)
-#define FIREBASE_V3_BYTES (FIREBASE_RECOVERY_FLAG_OFFSET + 1U)
+#define DEVICE_NAMESPACE "p1s_device_v1"
+#define WIFI_NAME_OFFSET 101U
+#define WIFI_BYTES (WIFI_NAME_OFFSET + DEVICE_NAME_LEN)
+#define FIREBASE_PAIRING_OFFSET (4U + DEVICE_FIREBASE_DATABASE_BYTES + DEVICE_FIREBASE_UID_BYTES + DEVICE_FIREBASE_REFRESH_BYTES)
+#define FIREBASE_RECOVERY_KEY_OFFSET (FIREBASE_PAIRING_OFFSET + 1U)
+#define FIREBASE_PROVISIONAL_OFFSET (FIREBASE_RECOVERY_KEY_OFFSET + DEVICE_FIREBASE_RECOVERY_KEY_BYTES)
+#define FIREBASE_BYTES (FIREBASE_PROVISIONAL_OFFSET + 1U)
 #define ATTEMPT_BYTES 80U
-#define PILOT_BOOT_KEY "boot_ok_fb_v1"
+#define BOOTSTRAP_KEY "boot_ok_v1"
 #define SETUP_PASSPHRASE_KEY "setup_key_v1"
 
-_Static_assert(offsetof(device_firebase_session_t, pairing_pending) == FIREBASE_V1_BYTES - 4U,
-    "Firebase credentials must retain their original layout");
+_Static_assert(offsetof(device_firebase_session_t, pairing_pending) == FIREBASE_PAIRING_OFFSET - 4U,
+    "Firebase credential fields must match the storage layout");
 
 static atomic_bool s_ready;
 static uint32_t get_u32(const uint8_t *p)
@@ -43,7 +43,7 @@ esp_err_t device_config_init(void)
     return err;
 }
 
-static esp_err_t read_record_version(const char *key, uint8_t *bytes, size_t expected, uint32_t version)
+static esp_err_t read_record(const char *key, uint8_t *bytes, size_t expected)
 {
     if (!atomic_load(&s_ready)) return ESP_ERR_INVALID_STATE;
     nvs_handle_t handle;
@@ -55,10 +55,8 @@ static esp_err_t read_record_version(const char *key, uint8_t *bytes, size_t exp
     nvs_close(handle);
     if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_ERR_NOT_FOUND;
     if (err != ESP_OK) return err;
-    return size == expected && get_u32(bytes) == version ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+    return size == expected && get_u32(bytes) == 1 ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
-static esp_err_t read_record(const char *key, uint8_t *bytes, size_t expected)
-{ return read_record_version(key, bytes, expected, 1); }
 
 static esp_err_t write_record(const char *key, const uint8_t *bytes, size_t size)
 {
@@ -104,37 +102,25 @@ static bool firebase_session_valid(const device_firebase_session_t *session)
     return session && session->database_url[0] && session->uid[0] && session->refresh_token[0] &&
         text_fits(session->database_url, sizeof(session->database_url)) &&
         text_fits(session->uid, sizeof(session->uid)) &&
-        text_fits(session->refresh_token, sizeof(session->refresh_token));
-}
-
-static bool recovery_key_valid(const char key[DEVICE_FIREBASE_RECOVERY_KEY_BYTES])
-{
-    const size_t length = DEVICE_FIREBASE_RECOVERY_KEY_BYTES - 1U;
-    return hex_key_valid(key, length);
+        text_fits(session->refresh_token, sizeof(session->refresh_token)) &&
+        hex_key_valid(session->recovery_key, sizeof(session->recovery_key) - 1U) &&
+        (!session->pairing_provisional || session->pairing_pending);
 }
 
 esp_err_t device_config_load_firebase(device_firebase_session_t *out)
 {
     if (!out) return ESP_ERR_INVALID_ARG;
-    uint8_t record[FIREBASE_V3_BYTES];
-    esp_err_t err = read_record_version("firebase_v3", record, sizeof(record), 3);
-    if (err == ESP_ERR_NOT_FOUND) err = read_record_version("firebase_v2", record, FIREBASE_V2_BYTES, 2);
-    if (err == ESP_ERR_NOT_FOUND) err = read_record("firebase_v1", record, FIREBASE_V1_BYTES);
+    uint8_t record[FIREBASE_BYTES];
+    const esp_err_t err = read_record("firebase_v1", record, sizeof(record));
     if (err != ESP_OK) return err;
-    const uint32_t version = get_u32(record);
+    if (record[FIREBASE_PAIRING_OFFSET] > 1 || record[FIREBASE_PROVISIONAL_OFFSET] > 1) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
     device_firebase_session_t session = {0};
-    memcpy(&session, record + 4, FIREBASE_V1_BYTES - 4U);
-    if (version >= 2) {
-        if (record[FIREBASE_V1_BYTES] > 1) return ESP_ERR_INVALID_RESPONSE;
-        session.pairing_pending = record[FIREBASE_V1_BYTES] == 1;
-    }
-    if (version == 3) {
-        memcpy(session.recovery_key, record + FIREBASE_V2_BYTES, sizeof(session.recovery_key));
-        if (!recovery_key_valid(session.recovery_key) || record[FIREBASE_RECOVERY_FLAG_OFFSET] > 1) {
-            return ESP_ERR_INVALID_RESPONSE;
-        }
-        session.recovery_pending = record[FIREBASE_RECOVERY_FLAG_OFFSET] == 1;
-    }
+    memcpy(&session, record + 4, FIREBASE_PAIRING_OFFSET - 4U);
+    session.pairing_pending = record[FIREBASE_PAIRING_OFFSET] == 1;
+    memcpy(session.recovery_key, record + FIREBASE_RECOVERY_KEY_OFFSET, sizeof(session.recovery_key));
+    session.pairing_provisional = record[FIREBASE_PROVISIONAL_OFFSET] == 1;
     if (!firebase_session_valid(&session)) return ESP_ERR_INVALID_RESPONSE;
     *out = session;
     return ESP_OK;
@@ -142,60 +128,47 @@ esp_err_t device_config_load_firebase(device_firebase_session_t *out)
 
 esp_err_t device_config_save_firebase(const device_firebase_session_t *session)
 {
-    if (!firebase_session_valid(session) || !recovery_key_valid(session->recovery_key)) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    uint8_t record[FIREBASE_V3_BYTES] = {0};
-    put_u32(record, 3);
-    memcpy(record + 4, session, FIREBASE_V1_BYTES - 4U);
-    record[FIREBASE_V1_BYTES] = session->pairing_pending;
-    memcpy(record + FIREBASE_V2_BYTES, session->recovery_key, sizeof(session->recovery_key));
-    record[FIREBASE_RECOVERY_FLAG_OFFSET] = session->recovery_pending;
-    return write_record("firebase_v3", record, sizeof(record));
+    if (!firebase_session_valid(session)) return ESP_ERR_INVALID_ARG;
+    uint8_t record[FIREBASE_BYTES] = {0};
+    put_u32(record, 1);
+    memcpy(record + 4, session, FIREBASE_PAIRING_OFFSET - 4U);
+    record[FIREBASE_PAIRING_OFFSET] = session->pairing_pending;
+    memcpy(record + FIREBASE_RECOVERY_KEY_OFFSET, session->recovery_key, sizeof(session->recovery_key));
+    record[FIREBASE_PROVISIONAL_OFFSET] = session->pairing_provisional;
+    return write_record("firebase_v1", record, sizeof(record));
 }
 
-esp_err_t device_config_bootstrap_confirmed(const uint8_t *pilot_image_hash)
+esp_err_t device_config_bootstrap_confirmed(const uint8_t *image_hash)
 {
-    if (pilot_image_hash) {
-        uint8_t record[4 + DEVICE_BOOTSTRAP_HASH_BYTES];
-        const esp_err_t err = read_record(PILOT_BOOT_KEY, record, sizeof(record));
-        if (err != ESP_OK) return err;
-        return memcmp(record + 4, pilot_image_hash, DEVICE_BOOTSTRAP_HASH_BYTES) == 0
-            ? ESP_OK : ESP_ERR_NOT_FOUND;
-    }
-    uint8_t bytes[8];
-    const esp_err_t err = read_record("boot_ok_v1", bytes, sizeof(bytes));
+    if (!image_hash) return ESP_ERR_INVALID_ARG;
+    uint8_t record[4 + DEVICE_BOOTSTRAP_HASH_BYTES];
+    const esp_err_t err = read_record(BOOTSTRAP_KEY, record, sizeof(record));
     if (err != ESP_OK) return err;
-    return get_u32(bytes + 4) == 1 ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+    return memcmp(record + 4, image_hash, DEVICE_BOOTSTRAP_HASH_BYTES) == 0
+        ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
-esp_err_t device_config_confirm_bootstrap(const uint8_t *pilot_image_hash)
+esp_err_t device_config_confirm_bootstrap(const uint8_t *image_hash)
 {
-    const esp_err_t existing = device_config_bootstrap_confirmed(pilot_image_hash);
+    const esp_err_t existing = device_config_bootstrap_confirmed(image_hash);
     if (existing == ESP_OK) return ESP_OK;
     if (existing != ESP_ERR_NOT_FOUND) return existing;
-    if (pilot_image_hash) {
-        uint8_t record[4 + DEVICE_BOOTSTRAP_HASH_BYTES] = {0};
-        put_u32(record, 1);
-        memcpy(record + 4, pilot_image_hash, DEVICE_BOOTSTRAP_HASH_BYTES);
-        return write_record(PILOT_BOOT_KEY, record, sizeof(record));
-    }
-    uint8_t bytes[8] = {0}; put_u32(bytes, 1); put_u32(bytes + 4, 1);
-    return write_record("boot_ok_v1", bytes, sizeof(bytes));
+    uint8_t record[4 + DEVICE_BOOTSTRAP_HASH_BYTES];
+    put_u32(record, 1);
+    memcpy(record + 4, image_hash, DEVICE_BOOTSTRAP_HASH_BYTES);
+    return write_record(BOOTSTRAP_KEY, record, sizeof(record));
 }
 
 esp_err_t device_config_load_wifi(device_wifi_credentials_t *out)
 {
     if (!out) return ESP_ERR_INVALID_ARG;
     uint8_t bytes[WIFI_BYTES];
-    esp_err_t err = read_record_version("wifi_v2", bytes, sizeof(bytes), 2);
-    const bool legacy = err == ESP_ERR_NOT_FOUND;
-    if (legacy) err = read_record("wifi_v1", bytes, WIFI_LEGACY_BYTES);
+    const esp_err_t err = read_record("wifi_v1", bytes, sizeof(bytes));
     if (err != ESP_OK) return err;
     device_wifi_credentials_t wifi = {0};
     memcpy(wifi.ssid, bytes + 4, 33);
     memcpy(wifi.password, bytes + 37, 64);
-    if (!legacy) memcpy(wifi.controller_name, bytes + WIFI_LEGACY_BYTES, DEVICE_NAME_LEN);
+    memcpy(wifi.controller_name, bytes + WIFI_NAME_OFFSET, DEVICE_NAME_LEN);
     if (!wifi_valid(&wifi)) return ESP_ERR_INVALID_RESPONSE;
     *out = wifi;
     return ESP_OK;
@@ -205,11 +178,11 @@ static esp_err_t save_wifi_record(const device_wifi_credentials_t *credentials)
 {
     if (!wifi_valid(credentials)) return ESP_ERR_INVALID_ARG;
     uint8_t bytes[WIFI_BYTES] = {0};
-    put_u32(bytes, 2);
+    put_u32(bytes, 1);
     memcpy(bytes + 4, credentials->ssid, strlen(credentials->ssid));
     memcpy(bytes + 37, credentials->password, strlen(credentials->password));
-    memcpy(bytes + WIFI_LEGACY_BYTES, credentials->controller_name, strlen(credentials->controller_name));
-    return write_record("wifi_v2", bytes, sizeof(bytes));
+    memcpy(bytes + WIFI_NAME_OFFSET, credentials->controller_name, strlen(credentials->controller_name));
+    return write_record("wifi_v1", bytes, sizeof(bytes));
 }
 
 esp_err_t device_config_seed_wifi(const device_wifi_credentials_t *seed)
@@ -269,7 +242,7 @@ esp_err_t device_config_save_attempt(const firmware_attempt_t *attempt)
     return write_record("attempt_v1", bytes, sizeof(bytes));
 }
 
-#define PRINTER_BYTES 376U
+#define PRINTER_BYTES 122U
 
 static bool ascii_alnum(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -318,7 +291,6 @@ esp_err_t device_config_load_printer(printer_connection_config_t *out) {
   memcpy(p.ipv4, bytes + 8, 16);
   memcpy(p.serial, bytes + 24, 33);
   memcpy(p.access_code, bytes + 57, 65);
-  /* Bytes 122..375 held a time server in earlier firmware; ignored now. */
   if (!printer_config_valid(&p))
     return ESP_ERR_INVALID_RESPONSE;
   *out = p;

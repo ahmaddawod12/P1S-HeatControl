@@ -131,9 +131,11 @@
                   <div><dt>Print state</dt><dd id="printer-state">—</dd></div>
                   <div><dt>Monitor P1S</dt><dd id="monitor-phase">—</dd></div>
                 </dl>
+                <p class="metric-note" id="monitor-detail" hidden></p>
                 <div class="button-row">
                   <button type="button" class="button" data-command="printer.monitorStart">Start Monitor P1S</button>
                   <button type="button" class="button" data-command="printer.monitorStop">Stop monitoring (keeps heating)</button>
+                  <button type="button" class="button" id="configure-printer" hidden disabled>Configure printer</button>
                 </div>
               </section>
 
@@ -172,6 +174,27 @@
         <input id="pair-code" name="code" class="code-input" minlength="8" maxlength="8" required autocomplete="off" autocapitalize="characters" spellcheck="false">
         <p class="feedback" id="pair-error" role="status"></p>
         <button class="button button-primary" id="pair-submit" type="submit">Pair controller</button>
+      </form>
+    </dialog>
+    <dialog id="printer-dialog" aria-labelledby="printer-dialog-title">
+      <form id="printer-config-form">
+        <div class="dialog-heading">
+          <h2 id="printer-dialog-title">Configure printer</h2>
+          <button class="button button-small" type="button" id="close-printer-config">Close</button>
+        </div>
+        <div class="printer-config-fields">
+          <label for="printer-ipv4">Printer IPv4 address</label>
+          <input id="printer-ipv4" inputmode="decimal" maxlength="15" required>
+          <label for="printer-serial">Printer serial number</label>
+          <input id="printer-serial" maxlength="32" autocapitalize="characters" spellcheck="false" required>
+          <label for="printer-access-code">Printer LAN access code</label>
+          <input id="printer-access-code" type="password" maxlength="64" autocomplete="off" aria-describedby="printer-code-help">
+          <span class="metric-note" id="printer-code-help"></span>
+          <label class="printer-enabled"><input type="checkbox" id="printer-enabled"> Connect to this printer</label>
+        </div>
+        <p id="printer-config-monitor" hidden>Saving printer settings ends the active Monitor P1S session and disables heating.</p>
+        <p class="feedback" id="printer-config-error" role="status"></p>
+        <button class="button button-primary" id="printer-config-save" type="submit">Save printer</button>
       </form>
     </dialog>
     <script type="module" src="/src/main.ts"></script>

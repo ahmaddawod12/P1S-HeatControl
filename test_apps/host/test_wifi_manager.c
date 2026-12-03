@@ -199,13 +199,17 @@ static void lease_loss_opens_fallback_and_reacquires(void)
     assert(!s_engine.status.connected);
     assert(!strcmp(s_engine.status.ip_addr, "0.0.0.0"));
     assert(atomic_load(&s_disconnect_epoch) == 1);
+    assert(!s_engine.status.ap_active && s_portal_starts == 1);
+    run_worker_at(11500);
     assert(s_engine.status.ap_active && s_portal_starts == 2);
     acquired.ip_info.ip.addr = 0x1700000a;
     got_ip_event(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &acquired);
     run_worker_at(32000);
-    assert(s_engine.status.connected && !s_engine.status.ap_active);
+    assert(s_engine.status.connected && s_engine.status.ap_active);
     assert(!strcmp(s_engine.status.ip_addr, "10.0.0.23"));
     assert(wifi_manager_connection_generation(&generation) && generation != original);
+    run_worker_at(42000);
+    assert(!s_engine.status.ap_active);
     assert(s_portal_stops == 2);
 }
 static void connected_with_setup_hotspot(void)

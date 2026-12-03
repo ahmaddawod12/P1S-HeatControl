@@ -81,7 +81,7 @@ esp_err_t firmware_update_request(void)
     app_runtime_get_status(&heat);
     /* Holding admission prevents a monitor from starting between this check
      * and the worker releasing the printer's TLS resources. */
-    if (!heat.uptime_ms || heat.enabled || heat.restore_pending || heat.heater_on || heat.fan_on ||
+    if (!heat.uptime_ms || heat.enabled || heat.heater_on || heat.fan_on ||
         app_runtime_monitor_active()) {
         service_operation_end(SERVICE_OPERATION_OTA);
         return ESP_ERR_NOT_ALLOWED;

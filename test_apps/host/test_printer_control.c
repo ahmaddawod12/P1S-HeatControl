@@ -15,17 +15,28 @@ static bool last_end_disable, stored_present, monitor_recoverable, clear_changed
 static unsigned begins, permits, ends, saves;
 static uint64_t last_permit;
 static uint64_t runtime_lock_delay;
-static esp_err_t begin_result;
+static bool disconnect_on_begin;
+static esp_err_t begin_result, permit_result;
 static esp_err_t clear_result;
 static service_operation_t owner;
 static printer_connection_config_t stored;
 
 static void heat_snapshot(app_status_t *out, void *c) { (void)c; *out = heat; }
-static esp_err_t monitor_begin(printer_monitor_phase_t phase, uint64_t until, uint64_t deadline, void *c) {
+static esp_err_t monitor_begin(printer_monitor_phase_t phase, uint64_t until, uint64_t deadline,
+                                const printer_link_status_t *link, void *c) {
   (void)c;
   assert(owner == SERVICE_OPERATION_PRINTER_MONITOR);
   now += runtime_lock_delay;
   if (deadline && now >= deadline) return ESP_ERR_TIMEOUT;
+  assert(printer_monitor_state_available(link));
+  if (disconnect_on_begin) {
+    link_state.connected = false;
+    link_state.state_known = false;
+    link_state.state = PRINTER_RUN_UNKNOWN;
+    ++link_state.connection_epoch;
+  }
+  if (!link_state.connected || link->connection_epoch != link_state.connection_epoch)
+    return ESP_ERR_NOT_ALLOWED;
   ++begins;
   last_permit = until;
   if (begin_result == ESP_OK) {
@@ -34,10 +45,16 @@ static esp_err_t monitor_begin(printer_monitor_phase_t phase, uint64_t until, ui
   }
   return begin_result;
 }
-static esp_err_t monitor_permit(printer_monitor_phase_t phase, uint64_t until, void *c) {
+static esp_err_t monitor_permit(printer_monitor_phase_t phase, uint64_t until,
+                                const printer_link_status_t *link, void *c) {
   (void)c;
+  assert(link);
   if (runtime_phase == PRINTER_MONITOR_OFF)
     return ESP_ERR_INVALID_STATE;
+  if (permit_result != ESP_OK)
+    return permit_result;
+  if (!printer_monitor_state_available(link) && until > last_permit && now >= last_permit)
+    return ESP_ERR_TIMEOUT;
   runtime_phase = phase;
   monitor_recoverable = true;
   ++permits;
@@ -127,11 +144,14 @@ static void restart(void) {
 static void reset(void) {
   now = 1000;
   runtime_lock_delay = 0;
+  disconnect_on_begin = false;
   heat = app_status_initial();
   heat.enabled = true;
   heat.state = HEAT_STATE_HEATING;
   link_state = (printer_link_status_t){.connected = true, .state_known = true,
                                        .state = PRINTER_RUN_RUNNING,
+                                       .last_known_state = PRINTER_RUN_RUNNING,
+                                       .job_id = "17001", .job_id_current = true,
                                        .received_ms = 1000};
   runtime_phase = PRINTER_MONITOR_OFF;
   monitor_recoverable = false;
@@ -139,6 +159,7 @@ static void reset(void) {
   begins = permits = ends = saves = 0;
   last_permit = 0;
   begin_result = ESP_OK;
+  permit_result = ESP_OK;
   clear_result = ESP_OK;
   clear_changed_record = false;
   owner = SERVICE_OPERATION_NONE;
@@ -151,6 +172,14 @@ static void reset(void) {
 static void poll_at(printer_run_state_t state, uint64_t t) {
   now = t;
   link_state.state = state;
+  link_state.state_known = state != PRINTER_RUN_UNKNOWN;
+  if (link_state.state_known)
+    link_state.last_known_state = state;
+  link_state.job_id_current = state == PRINTER_RUN_RUNNING || state == PRINTER_RUN_PAUSED;
+  if (link_state.job_id_current)
+    strcpy(link_state.job_id, "17001");
+  else if (link_state.state_known && state != PRINTER_RUN_PREPARING)
+    link_state.job_id[0] = '\0';
   link_state.received_ms = t;
   printer_control_poll();
 }
@@ -216,6 +245,21 @@ static void control_begin_refused_by_runtime(void) {
   begin_result = ESP_OK;
   assert(printer_control_monitor_start() == ESP_OK);
 }
+static void control_start_rejects_link_loss_during_admission(void) {
+  reset();
+  disconnect_on_begin = true;
+  assert(printer_control_monitor_start() == ESP_ERR_NOT_ALLOWED);
+  assert(status_now().monitor.phase == PRINTER_MONITOR_OFF);
+  expect_reason("disconnected", false);
+  printer_control_poll();
+  assert(last_permit == 0 && permits == 0 && owner == SERVICE_OPERATION_NONE);
+
+  disconnect_on_begin = false;
+  link_state.connected = true;
+  poll_at(PRINTER_RUN_RUNNING, 2000);
+  assert(printer_control_monitor_start() == ESP_OK);
+  assert(begins == 1 && last_permit == 7000);
+}
 static void control_start_paused_begins_held(void) {
   reset();
   poll_at(PRINTER_RUN_PAUSED, 1000);
@@ -264,6 +308,78 @@ static void control_pause_permits_zero(void) {
   poll_at(PRINTER_RUN_RUNNING, 3000);
   assert(last_permit == 8000);
 }
+static void control_unknown_renews_permit_up_to_recovery_deadline(void) {
+  reset();
+  assert(printer_control_monitor_start() == ESP_OK);
+  const uint64_t deadline = now + PRINTER_MONITOR_RECOVERY_MS;
+  assert(last_permit == now + PRINTER_MONITOR_PERMIT_MS);
+
+  for (uint64_t t = now + 1000; t < deadline; t += 1000) {
+    poll_at(PRINTER_RUN_UNKNOWN, t);
+    assert(status_now().monitor.hold == PRINTER_HOLD_NONE);
+    assert(last_permit > t && last_permit <= t + PRINTER_MONITOR_PERMIT_MS);
+  }
+  poll_at(PRINTER_RUN_UNKNOWN, deadline - 1);
+  assert(status_now().monitor.hold == PRINTER_HOLD_NONE);
+  assert(permits > 0 && last_permit == deadline);
+  poll_at(PRINTER_RUN_UNKNOWN, deadline);
+  assert(status_now().monitor.hold == PRINTER_HOLD_UNKNOWN);
+  assert(last_permit == 0 && ends == 0);
+
+  poll_at(PRINTER_RUN_RUNNING, deadline + 100);
+  assert(status_now().monitor.hold == PRINTER_HOLD_NONE);
+  assert(last_permit == now + PRINTER_MONITOR_PERMIT_MS && ends == 0);
+}
+static void control_recovery_cannot_extend_an_expired_runtime_permit(void) {
+  reset();
+  assert(printer_control_monitor_start() == ESP_OK);
+  const uint64_t initial_permit = last_permit;
+  link_state.connected = false;
+  permit_result = ESP_ERR_TIMEOUT;
+  poll_at(PRINTER_RUN_UNKNOWN, now + 1000);
+  assert(last_permit == initial_permit);
+  assert(status_now().monitor.permit_until_ms == initial_permit);
+
+  permit_result = ESP_OK;
+  poll_at(PRINTER_RUN_UNKNOWN, now + 1000);
+  const uint64_t expiry = last_permit;
+  assert(expiry == now + PRINTER_MONITOR_PERMIT_MS);
+
+  permit_result = ESP_ERR_TIMEOUT;
+  for (uint64_t t = now + 1000; t < expiry; t += 1000)
+    poll_at(PRINTER_RUN_UNKNOWN, t);
+  assert(status_now().monitor.permit_until_ms == expiry);
+
+  permit_result = ESP_OK;
+  poll_at(PRINTER_RUN_UNKNOWN, expiry);
+  assert(last_permit == 0 && status_now().monitor.hold == PRINTER_HOLD_DISCONNECTED);
+
+  link_state.connected = true;
+  poll_at(PRINTER_RUN_RUNNING, expiry + 1000);
+  assert(last_permit == now + PRINTER_MONITOR_PERMIT_MS);
+  assert(status_now().monitor.hold == PRINTER_HOLD_NONE);
+}
+static void rejected_watch_permit_keeps_preheat_cutoff(void) {
+  reset();
+  poll_at(PRINTER_RUN_IDLE, now);
+  assert(printer_control_monitor_start() == ESP_OK);
+  const uint64_t cutoff = now + PRINTER_MONITOR_WAIT_MS;
+  poll_at(PRINTER_RUN_IDLE, cutoff - 1000);
+  assert(last_permit == cutoff);
+
+  permit_result = ESP_ERR_NOT_ALLOWED;
+  poll_at(PRINTER_RUN_RUNNING, cutoff - 500);
+  const printer_monitor_status_t monitor = status_now().monitor;
+  assert(monitor.phase == PRINTER_MONITOR_WATCHING);
+  assert(monitor.permit_until_ms == cutoff && monitor.recovery_until_ms == cutoff);
+
+  permit_result = ESP_OK;
+  link_state.connected = false;
+  poll_at(PRINTER_RUN_UNKNOWN, cutoff - 100);
+  assert(last_permit == cutoff);
+  poll_at(PRINTER_RUN_UNKNOWN, cutoff);
+  assert(last_permit == 0 && status_now().monitor.hold == PRINTER_HOLD_DISCONNECTED);
+}
 static void control_stop_keeps_heating(void) {
   reset();
   assert(printer_control_monitor_start() == ESP_OK);
@@ -289,10 +405,52 @@ static void control_settings_change_ends(void) {
   assert(printer_control_monitor_start() == ESP_OK);
   printer_config_request_t request = {.value = stored, .access_code_present = true};
   strcpy(request.value.ipv4, "192.168.1.21");
-  assert(printer_control_request_config(&request) == ESP_OK);
+  uint32_t save_id = 0;
+  assert(printer_control_request_config(&request, &save_id) == ESP_OK && save_id != 0);
   poll_at(PRINTER_RUN_RUNNING, 2000);
   assert(saves == 1 && ends == 1 && last_end_disable);
   assert(status_now().monitor.last_end == PRINTER_MONITOR_END_SETTINGS);
+  assert(status_now().config_save_id == save_id);
+}
+static void control_settings_expiry_and_saved_code(void) {
+  reset();
+  printer_config_request_t request = {.value = stored, .access_code_present = false};
+  request.value.access_code[0] = '\0';
+  strcpy(request.value.serial, "OTHER123");
+  uint32_t save_id;
+  assert(printer_control_request_config_until(&request, now + 100, &save_id) == ESP_ERR_INVALID_ARG);
+  assert(owner == SERVICE_OPERATION_NONE);
+
+  strcpy(request.value.serial, stored.serial);
+  strcpy(request.value.ipv4, "192.168.1.21");
+  assert(printer_control_request_config_until(&request, now + 50, &save_id) == ESP_OK);
+  poll_at(PRINTER_RUN_RUNNING, now + 50);
+  const printer_control_status_t expired = status_now();
+  assert(!expired.applying && expired.config_save_id == save_id && !strcmp(expired.config_result, "expired"));
+  assert(expired.config_revision == request.expected_revision);
+  assert(saves == 0 && owner == SERVICE_OPERATION_NONE && !strcmp(stored.ipv4, "192.168.1.20"));
+
+  assert(printer_control_request_config_until(&request, now + 200, &save_id) == ESP_OK);
+  poll_at(PRINTER_RUN_RUNNING, now + 100);
+  const printer_control_status_t saved = status_now();
+  assert(!saved.applying && saved.config_save_id == save_id && !strcmp(saved.config_result, "saved"));
+  assert(saved.config_revision == request.expected_revision + 1);
+  assert(saves == 1 && !strcmp(stored.ipv4, request.value.ipv4) && !strcmp(stored.access_code, "code"));
+  strcpy(request.value.ipv4, "192.168.1.20");
+  assert(printer_control_request_config_until(&request, now + 200, &save_id) == ESP_ERR_INVALID_VERSION);
+  assert(owner == SERVICE_OPERATION_NONE && saves == 1 && !strcmp(stored.ipv4, "192.168.1.21"));
+}
+static void control_different_job_disables_heat(void) {
+  reset();
+  assert(printer_control_monitor_start() == ESP_OK);
+  now = 302000;
+  ++link_state.connection_epoch;
+  strcpy(link_state.job_id, "17002");
+  link_state.received_ms = now;
+  printer_control_poll();
+  assert(ends == 1 && last_end_disable && !heat.enabled);
+  assert(status_now().monitor.phase == PRINTER_MONITOR_OFF);
+  assert(status_now().monitor.last_end == PRINTER_MONITOR_END_JOB_CHANGED);
 }
 static void control_wait_remaining(void) {
   reset();
@@ -300,7 +458,12 @@ static void control_wait_remaining(void) {
   assert(printer_control_monitor_start() == ESP_OK);
   poll_at(PRINTER_RUN_IDLE, 61000);
   assert(status_now().wait_remaining_ms == 3600000ULL - 60000ULL);
-  poll_at(PRINTER_RUN_IDLE, 1000 + 3600000);
+  const uint64_t deadline = 1000 + PRINTER_MONITOR_WAIT_MS;
+  poll_at(PRINTER_RUN_IDLE, deadline - 1000);
+  assert(last_permit == deadline);
+  poll_at(PRINTER_RUN_UNKNOWN, deadline - 1);
+  assert(status_now().monitor.hold == PRINTER_HOLD_NONE);
+  poll_at(PRINTER_RUN_UNKNOWN, deadline);
   assert(ends == 1 && last_end_disable);
   assert(status_now().monitor.last_end == PRINTER_MONITOR_END_NO_PRINT);
 }
@@ -412,13 +575,19 @@ int main(void) {
   control_reasons();
   control_start_refused_when_not_ready();
   control_begin_refused_by_runtime();
+  control_start_rejects_link_loss_during_admission();
   control_start_paused_begins_held();
   control_start_refreshes_completion_baseline();
   control_leftover_finish_sequence();
   control_pause_permits_zero();
+  control_unknown_renews_permit_up_to_recovery_deadline();
+  control_recovery_cannot_extend_an_expired_runtime_permit();
+  rejected_watch_permit_keeps_preheat_cutoff();
   control_stop_keeps_heating();
   control_runtime_ended();
   control_settings_change_ends();
+  control_settings_expiry_and_saved_code();
+  control_different_job_disables_heat();
   control_wait_remaining();
   control_reboot_ends_a_watched_print();
   control_reboot_ends_a_waiting_session();

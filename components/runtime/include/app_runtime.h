@@ -74,12 +74,31 @@ void app_runtime_get_status(app_status_t *out_status);
 /* While monitoring, the relay may run only while the latest permit is current.
  * Recovered sessions start with no permit. Disabling heating ends the session. */
 #define APP_RUNTIME_MONITOR_PERMIT_MAX_MS 5000U
+/* Checks run synchronously under admission and must not call into runtime. */
+typedef bool (*app_runtime_monitor_permit_check_t)(const void *ctx);
 esp_err_t app_runtime_monitor_begin(printer_monitor_phase_t phase,
                                     uint64_t permit_until_ms);
 esp_err_t app_runtime_monitor_begin_until(printer_monitor_phase_t phase,
                                          uint64_t permit_until_ms, uint64_t deadline_ms);
+/* Validate the printer observation before granting the first permit. */
+esp_err_t app_runtime_monitor_begin_if_current(printer_monitor_phase_t phase,
+                                              uint64_t permit_until_ms, uint64_t deadline_ms,
+                                              app_runtime_monitor_permit_check_t is_current,
+                                              const void *ctx);
 esp_err_t app_runtime_monitor_permit(printer_monitor_phase_t phase,
                                      uint64_t permit_until_ms);
+/* Validate an extension after any required phase write. */
+esp_err_t app_runtime_monitor_permit_if_current(printer_monitor_phase_t phase,
+                                               uint64_t permit_until_ms,
+                                               app_runtime_monitor_permit_check_t is_current,
+                                               const void *ctx);
+/* During printer recovery, extending a permit requires it to still be active. */
+esp_err_t app_runtime_monitor_renew(printer_monitor_phase_t phase,
+                                   uint64_t permit_until_ms);
+esp_err_t app_runtime_monitor_renew_if_current(printer_monitor_phase_t phase,
+                                              uint64_t permit_until_ms,
+                                              app_runtime_monitor_permit_check_t is_current,
+                                              const void *ctx);
 /* Clear recovery before a printer settings change. A later permit saves the
  * phase again if the existing session continues. */
 esp_err_t app_runtime_monitor_suspend_recovery(void);

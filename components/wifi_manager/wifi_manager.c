@@ -227,7 +227,7 @@ static void refresh_rssi(uint64_t now)
     if (esp_wifi_sta_get_ap_info(&ap)!=ESP_OK) return;
     xSemaphoreTake(s_lock,portMAX_DELAY);
     /* A new association/IP event or a disconnect invalidates this sample.
-     * Never route a signal update through connected(): it renews AP grace. */
+     * A signal sample alone cannot establish a station connection. */
     if (!s_event.pending && epoch==atomic_load(&s_disconnect_epoch) &&
         strncmp((const char *)ap.ssid,s_engine.status.ssid,sizeof(ap.ssid))==0)
         s_engine.status.rssi=ap.rssi;
@@ -325,7 +325,10 @@ static esp_err_t init_stack(void)
         stage=STACK_AP;
     }
     if (stage<STACK_RADIO) {
-        const wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();
+        wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();
+        /* The pilot link repeatedly reported missing acknowledgments with frame aggregation enabled. */
+        init.ampdu_tx_enable=0;
+        init.ampdu_rx_enable=0;
         err=esp_wifi_init(&init); if (err!=ESP_OK) return err;
         stage=STACK_RADIO;
     }

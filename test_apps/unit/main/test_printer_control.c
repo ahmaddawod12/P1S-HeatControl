@@ -37,18 +37,20 @@ static void heat(app_status_t *out, void *ctx) {
   out->enabled = true;
 }
 static esp_err_t monitor_begin(printer_monitor_phase_t phase, uint64_t until,
-                               uint64_t deadline, void *ctx) {
+                               uint64_t deadline, const printer_link_status_t *link, void *ctx) {
   (void)until;
   (void)ctx;
   if (deadline && now(NULL) >= deadline) return ESP_ERR_TIMEOUT;
+  if (!link->connected || !link->state_known) return ESP_ERR_NOT_ALLOWED;
   atomic_fetch_add(&begins, 1);
   atomic_store(&active_phase, phase);
   return ESP_OK;
 }
 static esp_err_t monitor_permit(printer_monitor_phase_t phase, uint64_t until,
-                                void *ctx) {
+                                const printer_link_status_t *link, void *ctx) {
   (void)phase;
   (void)until;
+  (void)link;
   (void)ctx;
   return atomic_load(&active_phase) != PRINTER_MONITOR_OFF ? ESP_OK : ESP_ERR_INVALID_STATE;
 }

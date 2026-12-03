@@ -5,5 +5,5 @@
 
 #define DEVICE_NAME_LEN 23U
 
-/* Validate stored names, including the empty name used by older records. */
+/* An empty stored name selects the default controller name. */
 bool device_name_valid_n(const char *name, size_t capacity);

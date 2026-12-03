@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 #include "firebase_commands.h"
 #include "firebase_https.h"
+#include "firebase_printer_config.h"
 #include "firmware_update.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -21,20 +22,26 @@
 
 #define TEST_WAIT_MS 4000U
 
-typedef struct { char bytes[256]; } stream_event_t;
+typedef struct { char bytes[512]; } stream_event_t;
 static const stream_event_t empty_snapshot = {"event: put\ndata: {\"path\":\"/\",\"data\":null}\n\n"};
 static QueueHandle_t incoming_events;
 static SemaphoreHandle_t target_started, finish_target, disable_started, finish_disable, enable_started;
 static SemaphoreHandle_t enable_waiting, finish_enable;
 static SemaphoreHandle_t monitor_stop_waiting, finish_monitor_stop;
+static SemaphoreHandle_t read_waiting, finish_read;
 static SemaphoreHandle_t wifi_lock;
 static atomic_bool hold_enable;
+static atomic_bool hold_read;
 static atomic_bool relay_on = true;
 static atomic_bool wifi_connected = true, clock_recent = true;
 static atomic_uint wifi_generation;
 static atomic_uint enables;
 static atomic_uint stream_opens;
 static atomic_uint update_requests;
+enum { CONFIG_PENDING, CONFIG_FAILED, CONFIG_SAVED };
+static atomic_uint printer_config_requests;
+static atomic_int printer_config_state;
+static SemaphoreHandle_t printer_config_checked;
 static bool delay_first_headers;
 static const app_runtime_enable_guard_t *relay_guard;
 
@@ -44,6 +51,26 @@ esp_err_t firmware_update_request(void)
 {
     atomic_fetch_add(&update_requests, 1U);
     return ESP_OK;
+}
+
+esp_err_t firebase_printer_config_request(const firebase_printer_config_t *config,
+                                         uint64_t deadline, uint32_t *save_id)
+{
+    assert(monotonic_ms() < deadline);
+    assert(config->enabled && strcmp(config->ipv4, "192.168.1.40") == 0 && strcmp(config->serial, "P1S123") == 0);
+    assert(config->expected_revision == 7U);
+    if (atomic_load(&printer_config_requests) == 2U) return ESP_ERR_INVALID_VERSION;
+    *save_id = atomic_fetch_add(&printer_config_requests, 1U) + 1U;
+    return ESP_OK;
+}
+
+void printer_control_get_status(printer_control_status_t *out)
+{
+    *out = (printer_control_status_t) {.config_save_id = atomic_load(&printer_config_requests)};
+    const int state = atomic_load(&printer_config_state);
+    out->applying = state == CONFIG_PENDING;
+    if (out->applying) xSemaphoreGive(printer_config_checked);
+    else strcpy(out->config_result, state == CONFIG_SAVED ? "saved" : "storage_error");
 }
 
 void app_runtime_set_relay_start_guard(const app_runtime_enable_guard_t *guard) { relay_guard = guard; }
@@ -131,7 +158,13 @@ void esp_fill_random(void *out, size_t length)
     memset(out, (int) ++session_seed, length);
 }
 
-static struct http_fixture { firebase_https_connection_t *connection; } http;
+static struct http_fixture {
+    firebase_https_connection_t *connection;
+    http_event_handle_cb event_handler;
+    void *user_data;
+    stream_event_t pending;
+    size_t offset, length;
+} http;
 esp_err_t firebase_https_init(firebase_https_connection_t *connection,
                              esp_http_client_method_t method, const char *url, int budget_ms)
 {
@@ -143,6 +176,16 @@ esp_err_t firebase_https_init(firebase_https_connection_t *connection,
     return ESP_OK;
 }
 void firebase_https_cleanup(firebase_https_connection_t *connection) { assert(connection == http.connection); }
+esp_err_t esp_http_client_set_user_data(esp_http_client_handle_t client, void *data)
+{
+    client->user_data = data;
+    return ESP_OK;
+}
+esp_err_t esp_http_client_set_event_handler(esp_http_client_handle_t client, http_event_handle_cb handler)
+{
+    client->event_handler = handler;
+    return ESP_OK;
+}
 esp_err_t esp_http_client_set_header(esp_http_client_handle_t client, const char *name, const char *value)
 {
     assert(client == &http && strcmp(name, "Accept") == 0 && strcmp(value, "text/event-stream") == 0);
@@ -151,6 +194,7 @@ esp_err_t esp_http_client_set_header(esp_http_client_handle_t client, const char
 esp_err_t esp_http_client_open(esp_http_client_handle_t client, int length)
 {
     assert(client == &http && length == 0);
+    client->offset = client->length = 0;
     atomic_fetch_add(&stream_opens, 1U);
     return ESP_OK;
 }
@@ -170,15 +214,32 @@ esp_err_t esp_http_client_close(esp_http_client_handle_t client)
 { assert(client == &http); return ESP_OK; }
 int esp_http_client_read(esp_http_client_handle_t client, char *body, int capacity)
 {
-    stream_event_t event;
-    const int64_t remaining = (client->connection->deadline_us - esp_timer_get_time()) / 1000;
-    if (remaining <= 0 ||
-        xQueueReceive(incoming_events, &event, pdMS_TO_TICKS((uint32_t) remaining)) != pdTRUE) {
-        return -ESP_ERR_HTTP_EAGAIN;
+    if (client->offset == client->length) {
+        const int64_t remaining = (client->connection->deadline_us - esp_timer_get_time()) / 1000;
+        if (remaining <= 0 ||
+            xQueueReceive(incoming_events, &client->pending, pdMS_TO_TICKS((uint32_t) remaining)) != pdTRUE) {
+            return -ESP_ERR_HTTP_EAGAIN;
+        }
+        client->offset = 0;
+        client->length = strlen(client->pending.bytes);
     }
-    const size_t length = strlen(event.bytes);
-    assert(length <= (size_t) capacity);
-    memcpy(body, event.bytes, length);
+    size_t length = client->length - client->offset;
+    if (length > (size_t)capacity) length = (size_t)capacity;
+    char *data = client->pending.bytes + client->offset;
+    client->offset += length;
+    if (length) {
+        esp_http_client_event_t fragment = {.event_id = HTTP_EVENT_ON_DATA, .client = client,
+            .user_data = client->user_data, .data = data, .data_len = (int)(length / 2)};
+        assert(client->event_handler && client->event_handler(&fragment) == ESP_OK);
+        fragment.data = data + fragment.data_len;
+        fragment.data_len = (int)length - fragment.data_len;
+        assert(client->event_handler(&fragment) == ESP_OK);
+        if (client->offset == client->length && atomic_exchange(&hold_read, false)) {
+            xSemaphoreGive(read_waiting);
+            assert(xSemaphoreTake(finish_read, pdMS_TO_TICKS(TEST_WAIT_MS)) == pdTRUE);
+        }
+    }
+    memcpy(body, data, length);
     return (int) length;
 }
 
@@ -223,7 +284,7 @@ static void send_command(const char *session, const char *id, unsigned sequence,
     assert(xQueueSend(incoming_events, &event, 0) == pdTRUE);
 }
 
-static void expect_result(const char *id, const char *status)
+static const char *expect_result(const char *id, const char *status)
 {
     const uint64_t deadline = monotonic_ms() + TEST_WAIT_MS;
     firebase_command_result_t result;
@@ -233,6 +294,30 @@ static void expect_result(const char *id, const char *status)
     }
     assert(strcmp(result.id, id) == 0 && strcmp(result.status, status) == 0);
     firebase_commands_remove_result();
+    return result.reason;
+}
+
+static void printer_config_waits_for_storage_in_current_session(const char *session)
+{
+    const char payload[] = ",\"payload\":{\"enabled\":true,\"ipv4\":\"192.168.1.40\",\"serial\":\"P1S123\",\"expectedRevision\":7}";
+    printer_config_checked = xSemaphoreCreateBinary();
+    assert(printer_config_checked);
+    send_command("ffffffffffffffffffffffffffffffff", "old-session", 1, "printer.configure", payload, 30000);
+    atomic_store(&printer_config_state, CONFIG_FAILED);
+    send_command(session, "save-failed", 2, "printer.configure", payload, 30000);
+    expect_result("save-failed", "rejected");
+
+    atomic_store(&printer_config_state, CONFIG_PENDING);
+    send_command(session, "save-confirmed", 3, "printer.configure", payload, 30000);
+    assert(xSemaphoreTake(printer_config_checked, pdMS_TO_TICKS(TEST_WAIT_MS)) == pdTRUE);
+    firebase_command_result_t result;
+    assert(!firebase_commands_peek_result(&result));
+    atomic_store(&printer_config_state, CONFIG_SAVED);
+    expect_result("save-confirmed", "applied");
+    send_command(session, "stale-save", 4, "printer.configure", payload, 30000);
+    const char *reason = expect_result("stale-save", "rejected");
+    assert(reason && strcmp(reason, "printer_settings_changed") == 0);
+    assert(atomic_load(&printer_config_requests) == 2);
 }
 
 static void commands_wait_for_result_space(const char *session)
@@ -454,6 +539,31 @@ static void pending_enable_requires_current_wifi(const char *session, bool recon
     assert(!atomic_load(&relay_on) && atomic_load(&enables) == 0);
 }
 
+static void pending_enable_requires_live_stream(const char *session)
+{
+    atomic_store(&relay_on, false);
+    atomic_store(&hold_enable, true);
+    send_command(session, "pending-enable", 1, "heat.enable", "", 30000);
+    assert(xSemaphoreTake(enable_waiting, pdMS_TO_TICKS(TEST_WAIT_MS)) == pdTRUE);
+
+    const stream_event_t revoked = {"event: auth_revoked\ndata: \"token expired\"\n\n"};
+    atomic_store(&hold_read, true);
+    assert(xQueueSend(incoming_events, &revoked, 0) == pdTRUE);
+    assert(xSemaphoreTake(read_waiting, pdMS_TO_TICKS(TEST_WAIT_MS)) == pdTRUE);
+    firebase_command_status_t status;
+    firebase_commands_get_status(&status);
+    assert(!status.ready && status.session_id[0] == '\0');
+    xSemaphoreGive(finish_enable);
+    expect_result("pending-enable", "rejected");
+    assert(!atomic_load(&relay_on) && atomic_load(&enables) == 0);
+
+    xSemaphoreGive(finish_read);
+    assert(xQueueSend(incoming_events, &empty_snapshot, 0) == pdTRUE);
+    const firebase_command_status_t reconnected = wait_for_session(session);
+    send_command(reconnected.session_id, "restart", 2, "heat.setRestart", ",\"payload\":{\"restartC\":55.5}", 30000);
+    expect_result("restart", "applied");
+}
+
 int main(int argc, char **argv)
 {
     incoming_events = xQueueCreate(8, sizeof(stream_event_t));
@@ -466,10 +576,13 @@ int main(int argc, char **argv)
     finish_enable = xSemaphoreCreateBinary();
     monitor_stop_waiting = xSemaphoreCreateBinary();
     finish_monitor_stop = xSemaphoreCreateBinary();
+    read_waiting = xSemaphoreCreateBinary();
+    finish_read = xSemaphoreCreateBinary();
     wifi_lock = xSemaphoreCreateMutex();
     assert(incoming_events && target_started && finish_target && disable_started && finish_disable && enable_started);
     assert(enable_waiting && finish_enable);
     assert(monitor_stop_waiting && finish_monitor_stop && wifi_lock);
+    assert(read_waiting && finish_read);
     delay_first_headers = argc == 2 && strcmp(argv[1], "initial_snapshot_timeout") == 0;
     assert(firebase_commands_start() == ESP_OK);
     firebase_commands_set_auth("test-device", "id-token");
@@ -487,6 +600,8 @@ int main(int argc, char **argv)
     if (argc == 2) {
         if (strcmp(argv[1], "backpressure") == 0) commands_wait_for_result_space(channel.session_id);
         else if (strcmp(argv[1], "monitor_stop_session") == 0) monitor_stop_requires_current_session(channel.session_id);
+        else if (strcmp(argv[1], "printer_config_session") == 0)
+            printer_config_waits_for_storage_in_current_session(channel.session_id);
         else if (strcmp(argv[1], "token_renewal") == 0) disable_survives_token_refresh(channel);
         else if (strcmp(argv[1], "stream_reconnect") == 0) disable_survives_reconnect(channel, false);
         else if (strcmp(argv[1], "wifi_disconnect") == 0) disable_survives_reconnect(channel, true);
@@ -494,9 +609,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[1], "readings_only") == 0) readings_only_accepts_disable(channel.session_id);
         else if (strcmp(argv[1], "enable_wifi_loss") == 0) pending_enable_requires_current_wifi(channel.session_id, false);
         else if (strcmp(argv[1], "enable_wifi_reconnect") == 0) pending_enable_requires_current_wifi(channel.session_id, true);
+        else if (strcmp(argv[1], "stream_revocation") == 0) pending_enable_requires_live_stream(channel.session_id);
         else if (strcmp(argv[1], "restart_setting") == 0) {
+            atomic_store(&hold_read, true);
             send_command(channel.session_id, "restart", 1, "heat.setRestart", ",\"payload\":{\"restartC\":55.5}", 30000);
+            /* A complete event must execute while the HTTP read is still waiting. */
+            assert(xSemaphoreTake(read_waiting, pdMS_TO_TICKS(TEST_WAIT_MS)) == pdTRUE);
             expect_result("restart", "applied");
+            xSemaphoreGive(finish_read);
         }
         else if (strcmp(argv[1], "firmware_update") == 0) {
             send_command(channel.session_id, "ota", 1, "firmware.update", "", 30000);

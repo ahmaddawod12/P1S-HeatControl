@@ -18,6 +18,7 @@ esp_err_t device_config_init(void)
 esp_err_t device_config_bootstrap_confirmed(const uint8_t *pilot_image_hash)
 {
     assert(config_ready);
+    assert(pilot_image_hash);
     return bootstrap_marker && confirmed_image == pilot_image_hash ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
@@ -31,10 +32,8 @@ static void boot_gate_uses_the_image_confirmation(void)
 
     /* IDF initializes an empty first slot as VALID before app startup. */
     assert(firmware_boot_requires_marker(FIRMWARE_IMAGE_PERSONAL));
-    assert(firmware_boot_needs_confirmation(true, true, NULL));
+    assert(firmware_boot_needs_confirmation(true, true, pilot_image));
     bootstrap_marker = true;
-    config_ready = false; /* Simulate a bootstrap confirmation without an image hash. */
-    assert(!firmware_boot_needs_confirmation(true, true, NULL));
 
     assert(firmware_boot_requires_marker(FIRMWARE_IMAGE_FIREBASE_PILOT));
     assert(firmware_boot_needs_confirmation(true, true, pilot_image));

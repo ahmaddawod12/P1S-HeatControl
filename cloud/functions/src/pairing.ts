@@ -3,7 +3,7 @@ import type { Auth, DecodedIdToken } from 'firebase-admin/auth';
 import type { Database, Reference } from 'firebase-admin/database';
 import { warn } from 'firebase-functions/logger';
 import { HttpsError } from 'firebase-functions/v2/https';
-import { PAIRING_CODE_TTL_MS, isRecord, isUid } from './contract.js';
+import { PAIRING_CODE_TTL_MS, isRecord, isUid, type PairingReceipt } from './contract.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_SESSION_POLLS = 160;
@@ -183,7 +183,9 @@ function unavailableCode() {
   return new HttpsError('failed-precondition', 'This pairing code is unavailable. Check the controller for a current code.');
 }
 
-export async function claimPairingCode(db: Database, auth: Auth, ownerUid: string, input: unknown) {
+export async function claimPairingCode(
+  db: Database, auth: Auth, ownerUid: string, input: unknown,
+): Promise<PairingReceipt> {
   const code = isRecord(input) && Object.keys(input).length === 1 && typeof input.code === 'string'
     ? input.code.trim().toUpperCase()
     : '';
@@ -265,9 +267,8 @@ export async function pollPairing(db: Database, auth: Auth, input: unknown) {
 
 export async function completePairing(db: Database, auth: Auth, input: unknown) {
   if (!isRecord(input) || typeof input.idToken !== 'string' || !input.idToken.length ||
-      input.idToken.length >= 2048 || (Object.hasOwn(input, 'recoveryKey')
-        ? Object.keys(input).length !== 2 || !isRecoveryKey(input.recoveryKey) : Object.keys(input).length !== 1)) {
-    throw new HttpsError('invalid-argument', 'Invalid controller token.');
+      input.idToken.length >= 2048 || Object.keys(input).length !== 2 || !isRecoveryKey(input.recoveryKey)) {
+    throw new HttpsError('invalid-argument', 'Invalid controller token or recovery key.');
   }
 
   let token: DecodedIdToken;
@@ -287,15 +288,14 @@ export async function completePairing(db: Database, auth: Auth, input: unknown) 
   }
 
   // The controller calls this after committing its refresh credentials to flash.
-  const keyHash = isRecoveryKey(input.recoveryKey) ? digest(input.recoveryKey) : undefined;
+  const keyHash = digest(input.recoveryKey);
   const result = await db.ref(`deviceRegistry/${token.uid}`).transaction(current => {
     if (current === null) return current;
     if (!isRecord(current) || !isUid(current.ownerUid) ||
         (current.active !== true && !enrollmentPending(current, Date.now())) ||
-        (keyHash && current.recoveryKeyHash !== undefined && current.recoveryKeyHash !== keyHash)) return;
-    const confirmed: Record<string, unknown> = { ...current, active: true };
+        ((current.active === true || current.recoveryKeyHash !== undefined) && current.recoveryKeyHash !== keyHash)) return;
+    const confirmed: Record<string, unknown> = { ...current, active: true, recoveryKeyHash: keyHash };
     delete confirmed.pendingUntil;
-    if (keyHash) confirmed.recoveryKeyHash = keyHash;
     return confirmed;
   }, undefined, false);
   const registry = result.snapshot.val();

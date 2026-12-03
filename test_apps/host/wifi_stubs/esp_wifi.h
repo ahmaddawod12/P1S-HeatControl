@@ -19,8 +19,8 @@ typedef union {
     struct { uint8_t ssid[32], password[64]; } sta;
     struct { uint8_t ssid[32], ssid_len, channel, authmode, max_connection; } ap;
 } wifi_config_t;
-typedef struct { int unused; } wifi_init_config_t;
-#define WIFI_INIT_CONFIG_DEFAULT() {0}
+typedef struct { int ampdu_tx_enable, ampdu_rx_enable; } wifi_init_config_t;
+#define WIFI_INIT_CONFIG_DEFAULT() {.ampdu_tx_enable=1, .ampdu_rx_enable=1}
 esp_err_t esp_wifi_init(const wifi_init_config_t *);
 esp_err_t esp_wifi_set_storage(int);
 esp_err_t esp_wifi_set_mode(wifi_mode_t);

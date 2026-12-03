@@ -207,6 +207,47 @@ static bool value(parser_t *p, unsigned depth) {
     return literal(p, "null");
   return number(p, NULL, 0);
 }
+static bool remaining_time(parser_t *p) {
+  ws(p);
+  const char *start = p->s;
+  if (!value(p, 2))
+    return false;
+  p->r.has_remaining_minutes = false;
+  const char *end = p->s;
+  if (*start == '"') {
+    ++start;
+    --end;
+  }
+  if (start == end)
+    return true;
+  uint32_t minutes = 0;
+  for (const char *digit = start; digit < end; ++digit) {
+    if (*digit < '0' || *digit > '9' ||
+        minutes > (UINT32_MAX - (uint32_t)(*digit - '0')) / 10U)
+      return true;
+    minutes = minutes * 10U + (uint32_t)(*digit - '0');
+  }
+  p->r.has_remaining_minutes = true;
+  p->r.remaining_minutes = minutes;
+  return true;
+}
+static bool job_id(parser_t *p) {
+  ws(p);
+  const char *start = p->s;
+  if (p->r.has_job_id || !value(p, 2))
+    return false;
+  p->r.has_job_id = true;
+  if (*start != '"')
+    return true;
+
+  parser_t field = {.s = start, .end = p->s};
+  char *id = p->r.job_id;
+  if (!string(&field, id, sizeof(p->r.job_id)) ||
+      strspn(id, "0") == strlen(id) ||
+      id[strspn(id, "0123456789")] != '\0')
+    id[0] = '\0';
+  return true;
+}
 static printer_run_state_t state(const char *s) {
   if (!strcmp(s, "IDLE"))
     return PRINTER_RUN_IDLE;
@@ -222,7 +263,7 @@ static printer_run_state_t state(const char *s) {
     return PRINTER_RUN_FAILED;
   return PRINTER_RUN_UNKNOWN;
 }
-/* Validates the whole print object; keeps only gcode_state. */
+/* Validates the print object and reads the fields used by Monitor P1S. */
 static bool print_object(parser_t *p) {
   if (!take(p, '{'))
     return false;
@@ -240,6 +281,12 @@ static bool print_object(parser_t *p) {
         return false;
       p->r.has_state = true;
       p->r.state = state(s);
+    } else if (!strcmp(key, "mc_remaining_time")) {
+      if (!remaining_time(p))
+        return false;
+    } else if (!strcmp(key, "subtask_id")) {
+      if (!job_id(p))
+        return false;
     } else if (!strcmp(key, "command")) {
       char cmd[48];
       if (command_seen || !string(p, cmd, sizeof(cmd)))

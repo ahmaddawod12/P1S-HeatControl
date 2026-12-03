@@ -27,15 +27,71 @@ test('command validation matches the firmware target, calibration and empty payl
   for (const disableRevision of [-1, 1.5, null, '0', 4_294_967_296]) {
     assert.equal(readCommandRequest({ ...request(), disableRevision }), undefined);
   }
+  const { disableRevision, ...withoutRevision } = request();
+  assert.equal(readCommandRequest(withoutRevision), undefined);
 });
 
 test('latest and result decoding handles missing temperature and rejects mismatched acknowledgements', () => {
   assert.ok(readLatest(telemetry({ updatedAt: now, temperatureValid: false, temperatureC: undefined })));
-  assert.equal(readLatest(telemetry({ updatedAt: now, restorePending: true })).restorePending, true);
-  assert.equal(readLatest(telemetry({ updatedAt: now, restorePending: 'true' })), undefined);
+  assert.equal(readLatest(telemetry({ updatedAt: now, restorePending: true })), undefined);
   assert.equal(readLatest(telemetry({ updatedAt: now, temperatureC: undefined })), undefined);
   assert.equal(readLatest(telemetry({ updatedAt: now, schemaVersion: 2 })), undefined);
   assert.equal(readResult({ id: 'other', status: 'applied', timestamp: now, reason: '' }, 'request'), undefined);
+});
+
+test('baseline diagnostics are required and printer settings are optional', () => {
+  const latest = state().latest;
+  for (const key of ['restartC', 'printerLinkFailure', 'monitorHold', 'monitorEnd',
+    'monitorWaitMs', 'monitorRecoveryMs', 'canUpdate']) {
+    const incomplete = { ...latest };
+    delete incomplete[key];
+    assert.equal(readLatest(incomplete), undefined);
+  }
+  const fields = { monitorHold: 4, monitorEnd: 8, monitorWaitMs: 3_600_000,
+    monitorRecoveryMs: 300_000 };
+  assert.equal(readLatest(latest).monitorHold, 0);
+  assert.equal(readLatest(latest).printerConfig, undefined);
+  assert.deepEqual(readLatest({ ...latest, ...fields }), { ...latest, ...fields });
+  for (const invalid of [{ monitorHold: 5 }, { monitorEnd: -1 }, { monitorWaitMs: 3_600_001 },
+    { monitorRecoveryMs: 1.5 }, { monitorRecoveryMs: 300_001 },
+    { printerLinkFailure: 2.5 }, { printerLinkFailure: 6 }, { printerLinkFailure: null }]) {
+    assert.equal(readLatest({ ...latest, ...fields, ...invalid }), undefined);
+  }
+  const printerConfig = { enabled: false, accessCodeSet: false, ipv4: '', serial: '', revision: 0,
+    publicKey: Buffer.alloc(65).toString('base64') };
+  assert.deepEqual(readLatest({ ...latest, printerConfig }).printerConfig, printerConfig);
+  for (const invalid of [{ enabled: true }, { accessCodeSet: true }, { publicKey: 'invalid' }, { accessCode: 'test1234' },
+    { revision: -1 }, { revision: undefined }]) {
+    assert.equal(readLatest({ ...latest, printerConfig: { ...printerConfig, ...invalid } }), undefined);
+  }
+});
+
+test('printer configuration takes encrypted credentials and can retain a saved code for the same serial', () => {
+  const settings = { ipv4: '192.168.1.40', serial: 'P1S123', enabled: true };
+  const sealedAccessCode = Buffer.alloc(101).toString('base64');
+  const command = request('printer.configure', { ...settings, sealedAccessCode, expectedRevision: 0 });
+  assert.ok(readCommandRequest(command));
+  assert.equal(readCommandRequest(request('printer.openSetup')), undefined);
+  for (const invalid of [{ accessCode: 'test1234' }, { sealedAccessCode: 'invalid' }, { ipv4: '256.0.0.1' },
+    { serial: 'invalid/serial' }, { enabled: 'true' }, { expectedRevision: undefined }, { expectedRevision: -1 }]) {
+    assert.equal(readCommandAction(command.type, { ...command.payload, ...invalid }), undefined);
+  }
+  assert.deepEqual(submitCommand(state(), command, now), { error: 'printer-config-unavailable' });
+  const publicKey = Buffer.alloc(65).toString('base64');
+  const latest = { ...state().latest,
+    printerConfig: { publicKey, accessCodeSet: false, enabled: false, ipv4: '', serial: '', revision: 0 } };
+  const withoutCode = request(command.type, { ...settings, expectedRevision: 0 });
+  assert.deepEqual(submitCommand({ latest }, withoutCode, now), { error: 'printer-code-required' });
+  const submitted = submitCommand({ latest }, command, now);
+  assert.deepEqual(submitted.write.commands[command.requestId].payload, command.payload);
+  assert.match(submitted.write.commandReceipts[command.requestId].fingerprint, /^[0-9a-f]{64}$/);
+  assert.deepEqual(submitCommand(submitted.write, command, now + 1), { receipt: submitted.receipt });
+  latest.printerConfig = { ...settings, publicKey, accessCodeSet: true, revision: 1 };
+  assert.deepEqual(submitCommand({ latest }, withoutCode, now), { error: 'printer-settings-changed' });
+  const current = request(command.type, { ...settings, expectedRevision: 1 });
+  assert.deepEqual(submitCommand({ latest }, current, now).write.commands[current.requestId].payload, current.payload);
+  const newSerial = request(command.type, { ...current.payload, serial: 'P1S456' });
+  assert.deepEqual(submitCommand({ latest }, newSerial, now), { error: 'printer-code-required' });
 });
 
 test('heap readings are optional and contain an ordered pair of byte counts', () => {
@@ -48,7 +104,7 @@ test('heap readings are optional and contain an ordered pair of byte counts', ()
   }
 });
 
-test('restart requests respect the current target and require firmware support', () => {
+test('restart requests respect the current target', () => {
   const device = { latest: telemetry({ updatedAt: now, targetC: 60, restartC: 59 }) };
   assert.equal(readLatest(device.latest).restartC, 59);
   assert.equal(readLatest({ ...device.latest, restartC: 60 }), undefined);
@@ -61,7 +117,8 @@ test('restart requests respect the current target and require firmware support',
     assert.deepEqual(submitCommand(device, request('heat.setRestart', { restartC }), now), { error: 'restart-range' });
   }
   assert.equal(readCommandAction('heat.setRestart', { restartC: 55.25 }), undefined);
-  assert.deepEqual(submitCommand(state(), request('heat.setRestart', { restartC: 55 }), now), { error: 'restart-range' });
+  const stopped = { latest: telemetry({ updatedAt: now, targetC: 0 }) };
+  assert.deepEqual(submitCommand(stopped, request('heat.setRestart', { restartC: 55 }), now), { error: 'restart-range' });
 });
 
 test('command issuance binds a fresh session and expires after 30 seconds', () => {
@@ -91,7 +148,7 @@ test('firmware updates require a capable, idle controller', () => {
     assert.equal(submitted.write.commands[command.requestId].type, 'firmware.update');
   }
   for (const override of [
-    { canUpdate: undefined }, { heatEnabled: true }, { restorePending: true },
+    { canUpdate: false }, { heatEnabled: true },
     { heaterOn: true }, { fanOn: true }, { monitorPhase: 1 }, { updatePhase: 3 },
   ]) {
     assert.deepEqual(submitCommand({ latest: { ...latest, ...override } }, command, now),
@@ -115,21 +172,19 @@ test('retries retain the submitted receipt while the device is offline', () => {
   assert.deepEqual(submitCommand(reconnected, command, now + 1), { receipt: first.receipt });
   assert.deepEqual(submitCommand(reconnected, { ...command, sessionId: reconnected.latest.sessionId }, now + 1),
     { error: 'reused-request' });
-  const { sessionId: _originalSession, ...legacyRequest } = command;
-  assert.deepEqual(submitCommand(reconnected, legacyRequest, now + 1), { receipt: first.receipt });
-  delete reconnected.commandReceipts[command.requestId].sessionId;
-  assert.deepEqual(submitCommand(reconnected, command, now + 1), {
-    receipt: { id: command.requestId, expiresAt: now + 30_000 },
-  });
 });
 
 test('fresh readings accept Disable before the command session opens', () => {
   const device = { latest: telemetry({ updatedAt: now, commandReady: false, sessionId: '' }) };
   const { sessionId: _session, ...disable } = request('heat.disable');
+  assert.ok(readCommandRequest(disable));
   const stop = submitCommand(device, disable, now);
   assert.equal(stop.write.commands[disable.requestId].type, 'heat.disable');
   assert.equal(stop.receipt.sessionId, '00000000000000000000000000000000');
   assert.equal(stop.write.disableRevision, 1);
+  assert.deepEqual(submitCommand(stop.write, disable, now + 1), { receipt: stop.receipt });
+  delete stop.write.commandReceipts[disable.requestId].sessionId;
+  assert.deepEqual(submitCommand(stop.write, disable, now + 1), { error: 'reused-request' });
   assert.deepEqual(submitCommand(device, request(), now), { error: 'offline' });
   assert.deepEqual(submitCommand(device, disable, now + 45_000), { error: 'offline' });
 });
@@ -138,8 +193,8 @@ test('a new Enable must match the session in which it was submitted', () => {
   const oldEnable = request();
   const reconnected = { latest: telemetry({ updatedAt: now, sessionId: '89abcdef0123456789abcdef01234567' }) };
   assert.deepEqual(submitCommand(reconnected, oldEnable, now), { error: 'stale-session' });
-  const { sessionId: _oldSession, ...legacyEnable } = oldEnable;
-  assert.deepEqual(submitCommand(reconnected, legacyEnable, now), { error: 'stale-session' });
+  const { sessionId: _oldSession, ...withoutSession } = oldEnable;
+  assert.equal(readCommandRequest(withoutSession), undefined);
 
   const fresh = { ...request(), sessionId: reconnected.latest.sessionId };
   assert.equal(submitCommand(reconnected, fresh, now).receipt.sessionId, fresh.sessionId);

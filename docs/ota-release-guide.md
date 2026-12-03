@@ -1,30 +1,20 @@
 # OTA setup and releases
 
-Install the Firebase baseline over USB-to-UART. Once the controller is paired
-and idle, use **Check and install update** under **Firmware** in the dashboard.
-The board verifies each signed update and checks the new firmware at boot.
+Install Version 1 (`1.0.0`) over USB-to-UART. When a signed update is available,
+select **Check and install update** under **Firmware** while the controller is
+idle. The board verifies the update and checks the new firmware at boot.
 
 The shared-relay firmware targets classic ESP32-WROOM-32 controllers with
 4 MB flash and an active-high GPIO16 relay that starts LOW (off). Source and signed releases share the public
 [`ahmaddawod12/P1S-HeatControl`](https://github.com/ahmaddawod12/P1S-HeatControl)
-repository. Version **1.0.0** starts this release series.
-
-Earlier development firmware, including 1.0.5, points to the former
-`P1S-HeatControl-Releases` repository and refuses an older version. Install this
-1.0.0 baseline over USB once to adopt the new repository and relay polarity.
-Keep the normal OTA version checks enabled. Future updates must increase the
-version and retain the selected hardware profile.
-
-Earlier commissioning results in the [implementation status](ota-implementation-status.md)
-are historical evidence for the previous builds. Physical relay and OTA
-commissioning of this reset baseline remains a separate check.
+repository. Future updates must increase the version and retain the selected
+hardware profile.
 
 ## One-time USB setup
 
 Firmware for the shared GPIO16 relay uses the signed hardware identity
-`esp32-wroom-32-1relay`. Controllers with separate GPIO16 and GPIO17 relays
-require the shared-relay wiring and unloaded-relay checks before migrating by
-USB. OTA accepts updates within the installed hardware profile.
+`esp32-wroom-32-1relay`. Complete the unloaded-relay checks for this wiring.
+[Commissioning checklist](commissioning-checklist.md)
 
 Use the USB-to-UART adapter with the relay loads disconnected. The public
 profile in `config/sdkconfig.release` targets the hosted dashboard. When the
@@ -33,16 +23,29 @@ serial log. The controller generates it once and stores it in `device_cfg`.
 Use it to join the hotspot and enter the Wi-Fi settings on the setup page.
 Keep the passphrase private.
 
-Use an activated ESP-IDF v6.1 PowerShell environment. Select the adapter's COM
-port and put the ESP32 in download mode before running the flash command.
+Build the Version 1 source from an activated ESP-IDF v6.1 PowerShell
+environment. The first boot creates Version 1 settings. Set up Wi-Fi, pair the
+controller, and enter the printer and heat settings in the dashboard.
 
 ```powershell
-New-Item -ItemType Directory -Force build-bootstrap | Out-Null
-Copy-Item config/sdkconfig.release build-bootstrap/sdkconfig
-idf.py -B build-bootstrap -D SDKCONFIG=build-bootstrap/sdkconfig -D P1S_BOOTSTRAP_CREDENTIALS=OFF build
+New-Item -ItemType Directory -Force build-public-usb | Out-Null
+Copy-Item config/sdkconfig.release build-public-usb/sdkconfig
+idf.py -B build-public-usb -D SDKCONFIG=build-public-usb/sdkconfig -D P1S_BOOTSTRAP_CREDENTIALS=OFF build
 if ($LASTEXITCODE -ne 0) { throw 'Firmware build failed.' }
+```
+
+### Flash over USB
+
+Keep the relay loads disconnected. Select the adapter's COM port and put the
+ESP32 in download mode. Run the following commands from the repository root in
+the ESP-IDF v6.1 PowerShell environment. Set the build directory to
+`build-public-usb` for the public firmware or `build-bootstrap` for the
+private Firebase build.
+
+```powershell
+$p1sBuildDir = 'build-public-usb'
 $p1sPort = 'COMx' # Replace with the adapter's port.
-Push-Location build-bootstrap
+Push-Location -LiteralPath $p1sBuildDir -ErrorAction Stop
 try {
     python -m esptool --chip esp32 --port $p1sPort --baud 115200 --before no-reset --after no-reset write-flash '@flash_args'
     if ($LASTEXITCODE -ne 0) { throw 'Firmware flash failed.' }
@@ -53,8 +56,10 @@ try {
 
 Reset the board into normal boot after the write completes. This command uses
 the build's flash offsets and writes directly, without a flash backup. It
-resets the OTA boot selection and keeps existing Wi-Fi and pairing data when
-the board uses the same partition layout. If the write is interrupted, enter
+resets the OTA boot selection. When you flash Version 1 onto a board that ran
+a test build, set up Wi-Fi, pair the controller, and enter its printer settings
+again. Reflashing Version 1 preserves its saved Wi-Fi, pairing, and printer
+settings when the partition layout matches. If the write is interrupted, enter
 download mode and flash the image again. Published OTA packages use the
 signed release process below.
 
@@ -72,6 +77,24 @@ controller records completion of local health checks in `device_cfg` using the
 firmware image hash. The check applies to pilots provisioned through the setup
 portal as well as those with compiled Wi-Fi credentials. Later boots of a
 confirmed image can leave maintenance without needing the router.
+
+## Private Firebase build
+
+For a separate Firebase project, set these options in an ignored
+`sdkconfig.bootstrap`.
+
+| Option | Value |
+|---|---|
+| `CONFIG_P1S_FIREBASE_ENABLED` | `y` |
+| `CONFIG_P1S_FIREBASE_DATABASE_URL` | The project's HTTPS Realtime Database origin |
+| `CONFIG_P1S_FIREBASE_API_KEY` | The project's Firebase web API key |
+| `CONFIG_P1S_FIREBASE_PAIRING_URL` | The permanent Hosting URL followed by `/api/pairing` |
+| `CONFIG_P1S_FIREBASE_SETUP_PASSPHRASE` | A unique setup hotspot password of 8 to 63 bytes for the board |
+
+Build with `-D SDKCONFIG=sdkconfig.bootstrap` and flash the `build-bootstrap`
+output over USB. Pair that firmware with your project’s dashboard. Dashboard
+OTA is available in the public firmware paired with the hosted dashboard.
+[Build commands](../README.md#firebase-and-wi-fi-configuration) · [Flash over USB](#flash-over-usb)
 
 ## Reset Firebase enrollment over USB
 
@@ -110,18 +133,14 @@ key would break trust with installed controllers. GitHub documents
 and [manual workflow runs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
 No separate publication token is needed: the publishing job uses `GITHUB_TOKEN`.
 
-For example, to release `1.0.1`:
-
-1. Set `version.txt` to `1.0.1` and write `docs/releases/v1.0.1.md` with the
-   changes and any commissioning limitations.
-2. Commit those files with the intended firmware changes and merge into `main`.
-3. Run **Actions → Release firmware**. The workflow runs the Windows host,
+1. Commit the Version 1 source and [release notes](releases/v1.0.0.md) and merge
+   into `main`.
+2. Run **Actions → Release firmware**. The workflow runs the Windows host,
    setup page and local-publisher tests, builds the generic ESP-IDF 6.1 firmware
-   and Unity test image, runs the Python tool tests and compiled stack check,
-   signs and validates the package, and publishes `v1.0.1` at the tested commit.
-4. The final job checks GitHub's latest stable release and anonymously downloads
-   and validates both public assets. The dashboard can then install the release
-   through **Check and install update**.
+   and Unity test image, runs the Python tool tests,
+   signs and validates the package, and publishes `v1.0.0` at the tested commit.
+3. The final job checks GitHub's latest stable release and anonymously downloads
+   and validates both public assets.
 
 The workflow reads `version.txt` for the compiled image and the release tag.
 New versions must be stable `major.minor.patch`,
@@ -212,28 +231,19 @@ not enabled.
 
 ## Dashboard behavior and recovery
 
-Stop **Monitor P1S** before updating; update requests are rejected while it is
-active so preflight cannot interrupt monitored heating. Stopping monitoring
-keeps manual heating enabled. Press **Update firmware** once. A local worker checks the newest stable release
-without changing heating during an unsuccessful preflight. An equal/older
-release reports up to date. A newer compatible release starts maintenance,
-switches off the heater and fan, then streams to the inactive slot.
+Disable heating and confirm **Monitor P1S** is off. Select **Check and install
+update** under **Firmware**. The controller checks the latest stable release.
+An equal or older version reports **Up to date**. For a newer compatible
+release, the controller enters maintenance and streams the image into the
+inactive slot. The heater and fan stay off during installation.
 Target changes, enable and fault acknowledgement are blocked
 during maintenance. Digest, identity and native signature verification must all
 pass before the boot slot changes.
 
-The dashboard polls local progress and survives the reboot. It never retries an
-uncertain POST automatically. The new version is successful only after local
-boot confirmation; failed trial health returns to a previous confirmed image.
-Heating remains disabled after either boot. Wi-Fi credentials, target and
-calibration survive normal OTA updates. A failed or interrupted update is not
-retried automatically. A failed safe-off acknowledgement keeps maintenance
-latched and requires diagnosis.
+The dashboard receives progress through Firebase. **Installed** appears after
+the new image passes its boot checks. A failed boot check returns to a previous
+confirmed image when one is available. Settings and pairing survive normal
+updates. Heating remains disabled after installation.
 
-Keep USB accessible until the unloaded-relay tests in the commissioning
-checklist pass. The earlier `1.0.0 → 1.0.3 → 1.0.4` sequence used the former
-repository and hardware profile. Commission the new baseline separately and exercise
-interrupted downloads/power, bad signatures, startup stalls, rollback, saved
-settings and dashboard recovery. A build or host test does not demonstrate
-these physical results. See the [historical implementation and test status](ota-implementation-status.md)
-for earlier on-board checks, pending OTA tests and the private settings backup.
+Keep USB accessible during the unloaded-relay OTA checks.
+[OTA bench checklist](commissioning-checklist.md#ota-bench)

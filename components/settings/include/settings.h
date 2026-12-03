@@ -6,8 +6,7 @@
 #include "app_types.h"
 #include "esp_err.h"
 
-/* Schema 2 calibrates the DS18B20; schema 1 offsets belong to the NTC. */
-#define SETTINGS_SCHEMA_VERSION 2U
+#define SETTINGS_SCHEMA_VERSION 1U
 #define SETTINGS_DEFAULT_TARGET_C 60.0f
 #define SETTINGS_DEFAULT_CALIBRATION_C 0.0f
 #define SETTINGS_MIN_CALIBRATION_C (-10.0f)

@@ -21,7 +21,7 @@ esp_err_t nvs_flash_init(void) { return ESP_OK; }
 esp_err_t nvs_flash_erase(void) { namespace_exists = false; blob_size = 0; return ESP_OK; }
 esp_err_t nvs_open(const char *name, nvs_open_mode_t mode, nvs_handle_t *out)
 {
-    assert(strcmp(name, "heat_cfg") == 0);
+    assert(strcmp(name, "p1s_heat_v1") == 0);
     if (!namespace_exists && mode == NVS_READONLY) return ESP_ERR_NVS_NOT_FOUND;
     namespace_exists = true;
     *out = 1;
@@ -51,7 +51,7 @@ esp_err_t nvs_get_u8(nvs_handle_t handle, const char *key, uint8_t *out)
         *out = hysteresis_value;
         return ESP_OK;
     }
-    assert(strcmp(key, "heat_enabled") == 0);
+    assert(strcmp(key, "heat_mode") == 0);
     if (!heating_present) return ESP_ERR_NVS_NOT_FOUND;
     *out = heating_value;
     return ESP_OK;
@@ -65,7 +65,7 @@ esp_err_t nvs_set_u8(nvs_handle_t handle, const char *key, uint8_t value)
         hysteresis_value = value;
         return ESP_OK;
     }
-    assert(strcmp(key, "heat_enabled") == 0);
+    assert(strcmp(key, "heat_mode") == 0);
     heating_present = true;
     heating_value = value;
     return ESP_OK;
@@ -82,7 +82,7 @@ static void seed(uint32_t schema, float target, float offset)
     write_error = commit_error = ESP_OK;
 }
 
-static void test_ntc_offset_is_reset_once_without_losing_target(void)
+static void test_target_and_calibration_load_from_version_one(void)
 {
     seed(1, 55.5f, -7.0f);
     settings_data_t data;
@@ -90,26 +90,25 @@ static void test_ntc_offset_is_reset_once_without_losing_target(void)
     assert(settings_load(&data, &result) == ESP_OK);
     assert(result == SETTINGS_LOAD_LOADED);
     assert(data.target_c == 55.5f);
-    assert(data.calibration_offset_c == 0.0f);
-    assert(data.schema_version == 2);
-    /* The migrated record is persisted, rather than reset on every read. */
+    assert(data.calibration_offset_c == -7.0f);
+    assert(data.schema_version == 1);
     assert(settings_set_calibration(-0.5f) == ESP_OK);
     assert(settings_load(&data, &result) == ESP_OK);
     assert(data.target_c == 55.5f && data.calibration_offset_c == -0.5f);
-    assert(data.schema_version == 2);
+    assert(data.schema_version == 1);
 }
 
-static void test_migration_failures_are_not_reported_as_success(void)
+static void test_default_recovery_reports_storage_failures(void)
 {
     settings_data_t data;
     settings_load_result_t result;
-    seed(1, 80.0f, 10.0f); write_error = ESP_FAIL;
+    seed(2, 80.0f, 10.0f); write_error = ESP_FAIL;
     assert(settings_load(&data, &result) == ESP_FAIL);
-    seed(1, 80.0f, 10.0f); commit_error = ESP_FAIL;
+    seed(2, 80.0f, 10.0f); commit_error = ESP_FAIL;
     assert(settings_load(&data, &result) == ESP_FAIL);
 }
 
-static void test_corrupt_legacy_and_future_records_recover_defaults(void)
+static void test_corrupt_and_unknown_records_recover_defaults(void)
 {
     const settings_data_t invalid[] = {
         {1, 81.0f, 0.0f}, {1, 60.0f, NAN}, {99, 55.5f, 0.0f},
@@ -120,18 +119,15 @@ static void test_corrupt_legacy_and_future_records_recover_defaults(void)
         settings_load_result_t result;
         assert(settings_load(&data, &result) == ESP_OK);
         assert(result == SETTINGS_LOAD_RECOVERED_CORRUPT);
-        assert(data.schema_version == 2 && data.target_c == 60.0f && data.calibration_offset_c == 0.0f);
+        assert(data.schema_version == 1 && data.target_c == 60.0f && data.calibration_offset_c == 0.0f);
     }
 }
 
 static void test_heat_mode_record(void)
 {
-    seed(2, 60.0f, 0.0f);
-    heat_mode_t mode = HEAT_MODE_MANUAL;
+    seed(1, 60.0f, 0.0f);
+    heat_mode_t mode = HEAT_MODE_MANUAL_PENDING;
     assert(settings_load_heat_mode(&mode) == ESP_OK && mode == HEAT_MODE_OFF);
-    heating_present = true;
-    heating_value = 1; /* Existing firmware's saved Enable flag. */
-    assert(settings_load_heat_mode(&mode) == ESP_OK && mode == HEAT_MODE_MANUAL);
     const heat_mode_t modes[] = {
         HEAT_MODE_MONITOR_WAITING, HEAT_MODE_MONITOR_WATCHING, HEAT_MODE_MANUAL_PENDING,
         HEAT_MODE_LOCKOUT, HEAT_MODE_OFF,
@@ -141,7 +137,7 @@ static void test_heat_mode_record(void)
         assert(settings_load_heat_mode(&mode) == ESP_OK && mode == modes[i]);
     }
     heating_value = 6;
-    mode = HEAT_MODE_MANUAL;
+    mode = HEAT_MODE_MANUAL_PENDING;
     assert(settings_load_heat_mode(&mode) == ESP_ERR_INVALID_STATE && mode == HEAT_MODE_OFF);
     assert(settings_save_heat_mode((heat_mode_t) 6) == ESP_ERR_INVALID_ARG);
     commit_error = ESP_FAIL;
@@ -150,7 +146,7 @@ static void test_heat_mode_record(void)
 
 static void test_hysteresis_is_persisted_separately_from_existing_settings(void)
 {
-    seed(2, 55.0f, -0.5f);
+    seed(1, 55.0f, -0.5f);
     float gap;
     assert(settings_load_hysteresis(&gap) == ESP_OK && gap == 1.0f);
     assert(settings_set_hysteresis(0.0f) == ESP_ERR_INVALID_ARG);
@@ -171,9 +167,9 @@ static void test_hysteresis_is_persisted_separately_from_existing_settings(void)
 
 int main(void)
 {
-    test_ntc_offset_is_reset_once_without_losing_target();
-    test_migration_failures_are_not_reported_as_success();
-    test_corrupt_legacy_and_future_records_recover_defaults();
+    test_target_and_calibration_load_from_version_one();
+    test_default_recovery_reports_storage_failures();
+    test_corrupt_and_unknown_records_recover_defaults();
     test_heat_mode_record();
     test_hysteresis_is_persisted_separately_from_existing_settings();
     puts("settings: PASS");

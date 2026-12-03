@@ -12,6 +12,7 @@ typedef struct {
     wifi_manager_status_t status;
     char password[WIFI_MANAGER_PASSWORD_LEN];
     uint64_t retry_at, ap_retry_at;
+    uint64_t recovery_ap_at, recovery_stable_at;
     size_t retry_attempt;
     bool storage_ready;
 } wifi_engine_t;

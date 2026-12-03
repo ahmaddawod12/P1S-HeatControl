@@ -356,6 +356,37 @@ bool firebase_sse_feed(firebase_sse_t *stream, const char *bytes, size_t length,
     return true;
 }
 
+static bool ipv4_char(char c) { return (c >= '0' && c <= '9') || c == '.'; }
+
+static bool base64_char(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z') || c == '+' || c == '/' || c == '=';
+}
+
+static bool parse_printer_config(const cJSON *payload, firebase_printer_config_t *out)
+{
+    const cJSON *enabled = field(payload, "enabled");
+    const cJSON *sealed = field(payload, "sealedAccessCode");
+    const char *ipv4 = text_field(payload, "ipv4");
+    const char *serial = text_field(payload, "serial");
+    const char *code = text_field(payload, "sealedAccessCode");
+    const double revision = cJSON_GetNumberValue(field(payload, "expectedRevision"));
+    if (!cJSON_IsObject(payload) || cJSON_GetArraySize(payload) != (sealed ? 5 : 4) ||
+        revision < 0 || revision > UINT32_MAX || floor(revision) != revision ||
+        !cJSON_IsBool(enabled) || !text_valid(ipv4, sizeof(out->ipv4), ipv4_char) ||
+        !text_valid(serial, sizeof(out->serial), ascii_alnum) ||
+        (sealed && (!text_valid(code, sizeof(out->sealed_access_code), base64_char) ||
+                    strlen(code) < 128 || strlen(code) % 4 != 0))) return false;
+    *out = (firebase_printer_config_t) {
+        .expected_revision = (uint32_t)revision, .enabled = cJSON_IsTrue(enabled),
+    };
+    strcpy(out->ipv4, ipv4);
+    strcpy(out->serial, serial);
+    if (code) strcpy(out->sealed_access_code, code);
+    return true;
+}
+
 static bool parse_command(const cJSON *record, const char *id, const char *session,
                           firebase_command_t *out)
 {
@@ -387,6 +418,7 @@ static bool parse_command(const cJSON *record, const char *id, const char *sessi
         {"sensor.setCalibration", FIREBASE_COMMAND_CALIBRATE, "calibrationOffsetC"},
         {"printer.monitorStart", FIREBASE_COMMAND_MONITOR_START, NULL},
         {"printer.monitorStop", FIREBASE_COMMAND_MONITOR_STOP, NULL},
+        {"printer.configure", FIREBASE_COMMAND_CONFIGURE_PRINTER, NULL},
         {"firmware.update", FIREBASE_COMMAND_FIRMWARE_UPDATE, NULL},
     };
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
@@ -401,17 +433,22 @@ static bool parse_command(const cJSON *record, const char *id, const char *sessi
             const size_t length = strspn(record_session, "0123456789abcdef");
             if (length != FIREBASE_COMMAND_SESSION_BYTES - 1U || record_session[length] != '\0') return false;
         }
-        double value = 0;
+        *out = (firebase_command_t) {.type = types[i].type, .sequence = (uint32_t) sequence,
+            .issued_ms = (uint64_t) issued, .expires_ms = (uint64_t) expires};
+        if (out->type == FIREBASE_COMMAND_CONFIGURE_PRINTER) {
+            if (!parse_printer_config(payload, &out->printer_config)) return false;
+            strcpy(out->id, id);
+            return true;
+        }
         if (types[i].value_field) {
-            value = cJSON_GetNumberValue(field(payload, types[i].value_field));
+            const double value = cJSON_GetNumberValue(field(payload, types[i].value_field));
             if (!cJSON_IsObject(payload) || cJSON_GetArraySize(payload) != 1 ||
                 !isfinite(value) || value < -FLT_MAX || value > FLT_MAX) return false;
+            out->value = (float) value;
         } else if (payload && !cJSON_IsNull(payload) &&
                    (!cJSON_IsObject(payload) || cJSON_GetArraySize(payload) != 0)) {
             return false;
         }
-        *out = (firebase_command_t) {.type = types[i].type, .sequence = (uint32_t) sequence,
-            .issued_ms = (uint64_t) issued, .expires_ms = (uint64_t) expires, .value = (float) value};
         strcpy(out->id, id);
         return true;
     }

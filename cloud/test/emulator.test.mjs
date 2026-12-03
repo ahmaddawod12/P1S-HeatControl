@@ -23,7 +23,7 @@ const commandsPath = device => `devices/${device.uid}/commands`;
 const revisionPath = device => `devices/${device.uid}/disableRevision`;
 const resultPath = (device, id) => `devices/${device.uid}/results/${id}`;
 const command = (device, type = 'heat.disable', payload = {}) => ({
-  deviceUid: device.uid, type, payload, requestId: randomUUID(), sessionId: telemetry().sessionId,
+  deviceUid: device.uid, type, payload, requestId: randomUUID(), sessionId: telemetry().sessionId, disableRevision: 0,
 });
 const adminSet = (path, value) => rules.withSecurityRulesDisabled(context => context.database(testDatabaseUrl).ref(path).set(value));
 const adminGet = async path => {
@@ -86,14 +86,15 @@ test('the directory only lists controllers that confirm their saved credentials'
   assert.equal(await authUserExists(abandonedUid), true);
   assert.equal((await adminGet(abandonedRegistration)).active, false);
   assert.equal((await database(`devices/${abandonedUid}/latest`, pending, 'PUT', telemetry())).status, 401);
-  assert.equal((await confirmPairing(owner)).status, 403);
+  const recoveryKey = randomBytes(32).toString('hex');
+  assert.equal((await confirmPairing(owner, recoveryKey)).status, 403);
   assert.equal((await database(directory, owner)).data, null);
 
   const expiredAt = Date.now() - 1;
   const secretHash = createHash('sha256').update(start.data.sessionSecret).digest('hex');
   await adminSet(`pairing/sessions/${secretHash}/expiresAt`, expiredAt);
   await adminSet(`${abandonedRegistration}/pendingUntil`, expiredAt);
-  assert.equal((await confirmPairing(pending)).status, 403);
+  assert.equal((await confirmPairing(pending, recoveryKey)).status, 403);
   const next = await pair('begin', { deviceUid: '' });
   assert.equal(next.status, 200);
   assert.equal(await adminGet(abandonedRegistration), null);
@@ -114,10 +115,7 @@ test('the directory only lists controllers that confirm their saved credentials'
   });
   assert.equal(refresh.status, 200);
   const refreshed = { idToken: (await refresh.json()).id_token };
-  // Existing firmware can confirm with its original request. The updated
-  // controller registers a recovery key using the same authenticated UID.
-  assert.equal((await confirmPairing(refreshed)).status, 204);
-  const recoveryKey = randomBytes(32).toString('hex');
+  assert.equal((await confirmPairing(refreshed)).status, 400);
   assert.deepEqual(await pair('begin', { deviceUid: uid, recoveryKey }), {
     status: 403, data: { error: 'permission-denied' },
   });
@@ -193,18 +191,18 @@ test('re-enrollment requires both the stored recovery key and the current owner'
   assert.equal(token.sub, device.uid);
   assert.equal((await confirmPairing(credentials, device.recoveryKey)).status, 204);
 
-  // Outstanding legacy sessions lack a device-authorized recovery key.
-  const legacyCode = 'OLDTEST2';
-  const legacySecret = randomBytes(32).toString('base64url');
-  const key = createHash('sha256').update(legacySecret).digest('hex');
-  const codeHash = createHash('sha256').update(legacyCode).digest('hex');
+  // A recovery session needs proof from the controller.
+  const unverifiedCode = 'TESTKEY2';
+  const unverifiedSecret = randomBytes(32).toString('base64url');
+  const key = createHash('sha256').update(unverifiedSecret).digest('hex');
+  const codeHash = createHash('sha256').update(unverifiedCode).digest('hex');
   await adminSet(`pairing/codes/${codeHash}`, key);
   await adminSet(`pairing/sessions/${key}`, {
     codeHash, requestedUid: device.uid, expiresAt: Date.now() + 60000,
     ownerUid: owners[0].localId, deviceUid: device.uid,
   });
-  assert.equal((await call('claimPairing', { code: legacyCode }, owners[0])).status, 400);
-  assert.equal((await pair('poll', { sessionSecret: legacySecret })).status, 202);
+  assert.equal((await call('claimPairing', { code: unverifiedCode }, owners[0])).status, 400);
+  assert.equal((await pair('poll', { sessionSecret: unverifiedSecret })).status, 202);
 });
 
 test('a disabled controller cannot get a recovery code or token until an administrator restores it', async () => {
@@ -277,26 +275,49 @@ test('rules isolate owners and device access and validate the firmware snapshot'
   assert.equal((await database('pairing', owners[0])).status, 401);
   assert.equal((await database(statusPath(a), a.credentials, 'PUT', telemetry({ extra: true }))).status, 401);
   assert.equal((await database(statusPath(a), a.credentials, 'PUT', telemetry({ boardId: 'not-a-board' }))).status, 401);
-  assert.equal((await database(statusPath(a), a.credentials, 'PUT', telemetry({ restorePending: 'true' }))).status, 401);
+  assert.equal((await database(statusPath(a), a.credentials, 'PUT', telemetry({ restorePending: true }))).status, 401);
+  assert.equal((await database(statusPath(a), a.credentials, 'PUT',
+    telemetry({ printerLinkFailure: undefined }))).status, 401);
+  const printerConfig = { enabled: true, accessCodeSet: true, ipv4: '192.168.1.40', serial: 'P1S123', revision: 2,
+    publicKey: Buffer.alloc(65).toString('base64') };
+  for (const invalid of [{ monitorHold: 5 }, { monitorEnd: -1 }, { monitorWaitMs: 3_600_001 },
+    { monitorRecoveryMs: 1.5 }, { monitorRecoveryMs: 300_001 }, { printerConfig: { ...printerConfig, publicKey: 'invalid' } },
+    { printerConfig: { ...printerConfig, accessCode: 'test1234' } }, { printerConfig: { ...printerConfig, revision: 1.5 } },
+    { printerLinkFailure: 6 }, { printerLinkFailure: 2.5 },
+    { accessCode: 'test1234' }]) {
+    assert.equal((await database(statusPath(a), a.credentials, 'PUT', telemetry(invalid))).status, 401);
+  }
   for (const heap of [{ freeBytes: 10 }, { freeBytes: 10, minimumFreeBytes: 11 },
     { freeBytes: 10.5, minimumFreeBytes: 0 }, { freeBytes: 80092, minimumFreeBytes: -1 }]) {
     assert.equal((await database(statusPath(a), a.credentials, 'PUT', telemetry({ heap }))).status, 401);
   }
   const heap = { freeBytes: 80092, minimumFreeBytes: 25328 };
   assert.equal((await database(statusPath(a), a.credentials, 'PUT',
-    telemetry({ targetC: 60, restartC: 55, boardId: '7C87CE01020A', heap }))).status, 200);
+    telemetry({ targetC: 60, restartC: 55, boardId: '7C87CE01020A', heap,
+      monitorHold: 0, monitorEnd: 8, monitorWaitMs: 0, monitorRecoveryMs: 0, printerConfig, printerLinkFailure: 2 }))).status, 200);
   const latest = (await database(statusPath(a), owners[0])).data;
   assert.equal(latest.boardId, '7C87CE01020A');
   assert.deepEqual(latest.heap, heap);
+  assert.equal(latest.monitorEnd, 8);
+  assert.deepEqual(latest.printerConfig, printerConfig);
+  assert.equal(latest.printerLinkFailure, 2);
+  const savePrinter = command(a, 'printer.configure', { enabled: true, ipv4: printerConfig.ipv4,
+    serial: printerConfig.serial, expectedRevision: 1 });
+  assert.equal((await call('issueCommand', savePrinter, owners[1])).status, 403);
+  assert.equal((await call('issueCommand', savePrinter, a.credentials)).status, 403);
+  const stale = await call('issueCommand', savePrinter, owners[0]);
+  assert.equal(stale.status, 400);
+  assert.match(stale.data.error.message, /Printer settings changed/);
+  assert.equal((await database(`${commandsPath(a)}/${savePrinter.requestId}`, a.credentials)).data, null);
   assert.equal((await database(statusPath(a), a.credentials, 'PATCH',
     { targetC: 54, updatedAt: { '.sv': 'timestamp' } })).status, 401);
   assert.equal((await database(statusPath(a), a.credentials, 'PUT',
     telemetry({ targetC: 60, restartC: 39.5 }))).status, 401);
   assert.equal((await database(statusPath(a), a.credentials, 'PUT', telemetry({
     temperatureValid: false, temperatureC: undefined, commandReady: false, sessionId: '',
-    heatEnabled: false, heaterOn: false, fanOn: false, restorePending: true,
+    state: 'fault', fault: 'restart_lockout', heatEnabled: false, heaterOn: false, fanOn: false,
   }))).status, 200);
-  assert.equal((await database(statusPath(a), owners[0])).data.restorePending, true);
+  assert.equal((await database(statusPath(a), owners[0])).data.fault, 'restart_lockout');
   await adminSet(`deviceRegistry/${b.uid}/active`, false);
   assert.equal((await database(statusPath(b), b.credentials, 'PUT', telemetry())).status, 401);
   assert.equal((await database(commandsPath(b), b.credentials)).status, 401);
@@ -349,8 +370,8 @@ test('the backend rejects stale sessions and Disable supersedes old requests', a
   const disable = command(device);
   assert.equal((await call('issueCommand', disable, owners[0])).status, 200);
   assert.equal((await call('issueCommand', delayed, owners[0])).status, 400);
-  const { disableRevision: _legacy, ...legacyEnable } = delayed;
-  assert.equal((await call('issueCommand', legacyEnable, owners[0])).status, 400);
+  const { disableRevision: _revision, ...withoutRevision } = delayed;
+  assert.equal((await call('issueCommand', withoutRevision, owners[0])).status, 400);
   const inbox = await database(commandsPath(device), device.credentials);
   assert.deepEqual(Object.keys(inbox.data), [disable.requestId]);
   assert.equal(inbox.data[disable.requestId].sessionId, sessionId);

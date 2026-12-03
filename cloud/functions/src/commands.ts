@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import {
   COMMAND_TTL_MS, MAX_COMMAND_SEQUENCE, canRequestFirmwareUpdate, isCommandSession, isDisableRevision, isFresh, isRecord,
-  isRequestId, isRestartForTarget, isUid, readCommandAction, readResult, type Command, type CommandAction, type CommandReceipt,
+  isRequestId, isRestartForTarget, isUid, readCommandAction, readLatest, readPrinterConfig, readResult,
+  type Command, type CommandAction, type CommandReceipt,
   type CommandRequest,
 } from './contract.js';
 
@@ -10,24 +12,21 @@ const RECEIPT_LIFETIME_MS = 24 * 60 * 60 * 1_000;
 const UNBOUND_DISABLE_SESSION = '00000000000000000000000000000000';
 
 type CommandError = 'offline' | 'queue-full' | 'reused-request' | 'sequence-exhausted' | 'superseded' | 'stale-session' |
-  'restart-range' | 'update-unavailable';
+  'pilot-firmware' | 'restart-range' | 'update-unavailable' | 'printer-config-unavailable' | 'printer-code-required' | 'printer-settings-changed';
 export type Submission =
   | { receipt: CommandReceipt; write?: Record<string, unknown> }
   | { error: CommandError };
 
 export function readCommandRequest(value: unknown): CommandRequest | undefined {
-  if (!isRecord(value) || !isUid(value.deviceUid) || !isRequestId(value.requestId)) return;
-  const includesRevision = Object.hasOwn(value, 'disableRevision');
-  const disableRevision = includesRevision ? value.disableRevision : 0;
+  if (!isRecord(value) || !isUid(value.deviceUid) || !isRequestId(value.requestId) ||
+      !isDisableRevision(value.disableRevision)) return;
   const includesSession = Object.hasOwn(value, 'sessionId');
   const sessionId = includesSession ? value.sessionId : undefined;
-  if (Object.keys(value).length !== 4 + Number(includesRevision) + Number(includesSession) ||
-      !isDisableRevision(disableRevision) || (includesSession && !isCommandSession(sessionId))) return;
   const action = readCommandAction(value.type, value.payload);
-  if (action) {
-    return { ...action, deviceUid: value.deviceUid, requestId: value.requestId,
-      disableRevision, sessionId: typeof sessionId === 'string' ? sessionId : undefined };
-  }
+  if (!action || Object.keys(value).length !== 5 + Number(includesSession) ||
+      ((includesSession || action.type !== 'heat.disable') && !isCommandSession(sessionId))) return;
+  return { ...action, deviceUid: value.deviceUid, requestId: value.requestId,
+    disableRevision: value.disableRevision, sessionId: typeof sessionId === 'string' ? sessionId : undefined };
 }
 
 function recordEntries(value: unknown): [string, Record<string, unknown>][] {
@@ -36,7 +35,8 @@ function recordEntries(value: unknown): [string, Record<string, unknown>][] {
 }
 
 function fingerprint(action: CommandAction) {
-  return JSON.stringify([action.type, action.payload]);
+  const json = JSON.stringify([action.type, action.payload]);
+  return action.type === 'printer.configure' ? createHash('sha256').update(json).digest('hex') : json;
 }
 
 export function submitCommand(current: unknown, request: CommandRequest, now: number): Submission {
@@ -47,13 +47,11 @@ export function submitCommand(current: unknown, request: CommandRequest, now: nu
     id === request.requestId && typeof receipt.retainUntil === 'number' && receipt.retainUntil > now)?.[1];
   if (previous) {
     if (previous.fingerprint !== fingerprint(request) || typeof previous.expiresAt !== 'number' ||
-        (!disable && request.sessionId && isCommandSession(previous.sessionId) &&
-          request.sessionId !== previous.sessionId)) {
+        !isCommandSession(previous.sessionId) ||
+        (!disable && request.sessionId !== previous.sessionId)) {
       return { error: 'reused-request' };
     }
-    const receipt: CommandReceipt = { id: request.requestId, expiresAt: previous.expiresAt };
-    if (isCommandSession(previous.sessionId)) receipt.sessionId = previous.sessionId;
-    return { receipt };
+    return { receipt: { id: request.requestId, expiresAt: previous.expiresAt, sessionId: previous.sessionId } };
   }
 
   const disableRevision = device.disableRevision ?? 0;
@@ -61,21 +59,28 @@ export function submitCommand(current: unknown, request: CommandRequest, now: nu
   // fences commands that arrive after Disable and have never been queued.
   if (!disable && request.disableRevision !== disableRevision) return { error: 'superseded' };
 
-  const latest = device.latest;
-  if (!isRecord(latest) || latest.schemaVersion !== 1 || !isFresh(latest.updatedAt, now)) {
+  const latest = readLatest(device.latest);
+  if (!latest || !isFresh(latest.updatedAt, now)) {
     return { error: 'offline' };
   }
+  if (!disable && latest.restorePending !== undefined) return { error: 'pilot-firmware' };
   const readySession = latest.commandReady === true && isCommandSession(latest.sessionId) ? latest.sessionId : undefined;
   if (!disable && !readySession) return { error: 'offline' };
-  // Older clients can recover receipts and send Disable. New heating actions
-  // require the session the dashboard was showing when the user submitted them.
+  // Heating actions require the session advertised when the user submitted them.
   if (!disable && request.sessionId !== readySession) return { error: 'stale-session' };
   if (request.type === 'firmware.update' && !canRequestFirmwareUpdate(latest)) {
     return { error: 'update-unavailable' };
   }
+  if (request.type === 'printer.configure') {
+    const config = readPrinterConfig(latest.printerConfig);
+    if (!config) return { error: 'printer-config-unavailable' };
+    if (request.payload.expectedRevision !== config.revision) return { error: 'printer-settings-changed' };
+    if (!request.payload.sealedAccessCode && (!config.accessCodeSet || request.payload.serial !== config.serial)) {
+      return { error: 'printer-code-required' };
+    }
+  }
   if (request.type === 'heat.setRestart' &&
-      (latest.targetC === 0 || !isRestartForTarget(latest.restartC, latest.targetC) ||
-       !isRestartForTarget(request.payload.restartC, latest.targetC))) {
+      (latest.targetC === 0 || !isRestartForTarget(request.payload.restartC, latest.targetC))) {
     return { error: 'restart-range' };
   }
   const resultRecords = isRecord(device.results) ? device.results : {};
@@ -89,10 +94,10 @@ export function submitCommand(current: unknown, request: CommandRequest, now: nu
   if (typeof lastSequence !== 'number' || !Number.isInteger(lastSequence) ||
       lastSequence < 0 || lastSequence >= MAX_COMMAND_SEQUENCE) return { error: 'sequence-exhausted' };
 
+  const { deviceUid: _deviceUid, requestId, disableRevision: _revision, sessionId: _session, ...action } = request;
   const command: Command = {
-    id: request.requestId,
-    type: request.type,
-    payload: request.payload,
+    ...action,
+    id: requestId,
     sessionId: readySession ?? UNBOUND_DISABLE_SESSION,
     sequence: lastSequence + 1,
     issuedAt: now,

@@ -14,8 +14,8 @@ static struct {
   printer_control_status_t status;
   printer_monitor_status_t monitor;
   SemaphoreHandle_t lock;
-  TaskHandle_t task;
   unsigned command;
+  uint64_t config_deadline_ms;
   bool configured;
 } s;
 static atomic_bool started;
@@ -42,7 +42,7 @@ static const char *reason_for(const app_status_t *heat) {
     return "monitoring";
   if (!link->connected)
     return "disconnected";
-  if (!link->state_known || link->state == PRINTER_RUN_UNKNOWN)
+  if (!printer_monitor_state_available(link))
     return "state_unknown";
   if (!heat->enabled || heat->state == HEAT_STATE_FAULT ||
       heat->fault != HEAT_FAULT_NONE)
@@ -56,11 +56,15 @@ static void publish(const app_status_t *heat, uint64_t now) {
   snprintf(s.status.reason, sizeof(s.status.reason), "%s", reason_for(heat));
   s.status.can_monitor = !strcmp(s.status.reason, "ready");
 }
-static uint64_t permit_for(uint64_t now) {
-  return printer_monitor_heat_allowed(&s.monitor) ? now + PRINTER_MONITOR_PERMIT_MS
-                                                  : 0;
-}
 #ifndef PRINTER_CONTROL_MANUAL_POLL
+static void link_worker(void *ctx) {
+  (void)ctx;
+  ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+  while (true) {
+    s.ops.link_tick(s.ops.now_ms(s.ops.ctx), s.ops.ctx);
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
 static void worker(void *ctx) {
   (void)ctx;
   while (true) {
@@ -105,13 +109,19 @@ esp_err_t printer_control_start_with_ops(const printer_control_ops_t *ops) {
   app_status_t heat;
   ops->heat_snapshot(&heat, ops->ctx);
   publish(&heat, now);
-  atomic_store(&started, true);
 #ifndef PRINTER_CONTROL_MANUAL_POLL
-  if (xTaskCreate(worker, "printer_control", 6144, NULL, 3, &s.task) !=
-      pdPASS) {
-    atomic_store(&started, false);
+  /* MQTT teardown can wait on the socket. Keep permit renewals independent. */
+  TaskHandle_t link_task;
+  if (xTaskCreate(link_worker, "printer_link", 6144, NULL, 3, &link_task) != pdPASS)
+    return ESP_ERR_NO_MEM;
+  if (xTaskCreate(worker, "printer_control", 6144, NULL, 3, NULL) != pdPASS) {
+    vTaskDelete(link_task);
     return ESP_ERR_NO_MEM;
   }
+  atomic_store(&started, true);
+  xTaskNotifyGive(link_task);
+#else
+  atomic_store(&started, true);
 #endif
   return ESP_OK;
 }
@@ -138,11 +148,15 @@ esp_err_t printer_control_monitor_start_until(uint64_t deadline_ms) {
   const printer_monitor_status_t previous = s.monitor;
   if (!expired && s.status.can_monitor &&
       printer_monitor_start(&s.monitor, &s.status.link, now)) {
-    result = s.ops.monitor_begin(s.monitor.phase, permit_for(now), deadline_ms, s.ops.ctx);
-    if (result != ESP_OK)
+    result = s.ops.monitor_begin(s.monitor.phase, s.monitor.permit_until_ms,
+                                 deadline_ms, &s.status.link, s.ops.ctx);
+    if (result != ESP_OK) {
       s.monitor = previous;
+      s.ops.link_status(&s.status.link, s.ops.ctx);
+      s.ops.heat_snapshot(&heat, s.ops.ctx);
+    }
   }
-  publish(&heat, now);
+  publish(&heat, s.ops.now_ms(s.ops.ctx));
   unlock();
   s.ops.gate_end(SERVICE_OPERATION_PRINTER_MONITOR, s.ops.ctx);
   return result;
@@ -178,7 +192,7 @@ esp_err_t printer_control_monitor_stop(void) {
   return printer_control_monitor_stop_until(0, NULL, 0);
 }
 static esp_err_t config_admit(const printer_config_request_t *request,
-                              bool forget) {
+                              bool forget, uint64_t deadline_ms, uint32_t *save_id) {
   if (!atomic_load(&started))
     return ESP_ERR_INVALID_STATE;
   if (!forget && !request)
@@ -191,7 +205,9 @@ static esp_err_t config_admit(const printer_config_request_t *request,
   }
   printer_connection_config_t candidate = {0};
   esp_err_t result = ESP_OK;
-  if (!forget) {
+  if (!forget && request->expected_revision != s.status.config_revision) {
+    result = ESP_ERR_INVALID_VERSION;
+  } else if (!forget) {
     candidate = request->value;
     if (!request->access_code_present && s.configured &&
         !strcmp(candidate.serial, s.config.serial))
@@ -201,12 +217,19 @@ static esp_err_t config_admit(const printer_config_request_t *request,
   }
   if (s.command)
     result = ESP_ERR_NOT_ALLOWED;
+  if (deadline_ms && s.ops.now_ms(s.ops.ctx) >= deadline_ms)
+    result = ESP_ERR_TIMEOUT;
   if (result == ESP_OK) {
     s.pending = candidate;
     s.command = forget ? 2 : 1;
+    s.config_deadline_ms = deadline_ms;
     s.status.applying = true;
     s.status.can_monitor = false;
     strcpy(s.status.config_result, "pending");
+    if (++s.status.config_save_id == 0)
+      ++s.status.config_save_id;
+    if (save_id)
+      *save_id = s.status.config_save_id;
   }
   unlock();
   if (result != ESP_OK)
@@ -214,11 +237,15 @@ static esp_err_t config_admit(const printer_config_request_t *request,
   return result;
 }
 esp_err_t
-printer_control_request_config(const printer_config_request_t *request) {
-  return config_admit(request, false);
+printer_control_request_config(const printer_config_request_t *request, uint32_t *save_id) {
+  return printer_control_request_config_until(request, 0, save_id);
+}
+esp_err_t printer_control_request_config_until(const printer_config_request_t *request,
+                                               uint64_t deadline_ms, uint32_t *save_id) {
+  return config_admit(request, false, deadline_ms, save_id);
 }
 esp_err_t printer_control_forget_config(void) {
-  return config_admit(NULL, true);
+  return config_admit(NULL, true, 0, NULL);
 }
 /* On a storage error, make sure the saved record still represents the active
  * connection before allowing the next permit to save the session again. */
@@ -234,24 +261,32 @@ void printer_control_poll(void) {
   if (!atomic_load(&started))
     return;
   unsigned command = 0;
+  uint64_t deadline_ms = 0;
   printer_connection_config_t pending = {0};
   esp_err_t result = ESP_OK;
   if (lock()) {
     command = s.command;
     s.command = 0;
-    pending = s.pending;
     if (command) {
+      pending = s.pending;
+      memset(&s.pending, 0, sizeof(s.pending));
+      deadline_ms = s.config_deadline_ms;
       /* Clear the saved session before changing the printer record. A reset
        * between the writes must not attach the old session to another printer. */
-      result = s.ops.monitor_suspend_recovery(s.ops.ctx);
+      result = deadline_ms && s.ops.now_ms(s.ops.ctx) >= deadline_ms
+          ? ESP_ERR_TIMEOUT : s.ops.monitor_suspend_recovery(s.ops.ctx);
     }
     unlock();
   }
   if (command) {
     const bool recovery_suspended = result == ESP_OK;
-    if (recovery_suspended)
-      result = command == 1 ? s.ops.save_config(&pending, s.ops.ctx)
-                            : s.ops.clear_config(s.ops.ctx);
+    if (recovery_suspended) {
+      if (deadline_ms && s.ops.now_ms(s.ops.ctx) >= deadline_ms)
+        result = ESP_ERR_TIMEOUT;
+      else
+        result = command == 1 ? s.ops.save_config(&pending, s.ops.ctx)
+                              : s.ops.clear_config(s.ops.ctx);
+    }
     xSemaphoreTake(s.lock, portMAX_DELAY);
     if (recovery_suspended && s.monitor.phase != PRINTER_MONITOR_OFF &&
         (result == ESP_OK || !stored_config_matches())) {
@@ -263,15 +298,18 @@ void printer_control_poll(void) {
       (void)s.ops.link_configure(&pending, s.ops.ctx);
       s.config = pending;
       s.configured = command == 1;
+      ++s.status.config_revision;
       redacted_config();
     }
     s.status.applying = false;
     strcpy(s.status.config_result,
-           result == ESP_OK ? "saved" : "save_failed");
+           result == ESP_OK ? "saved" : result == ESP_ERR_TIMEOUT ? "expired" : "save_failed");
     unlock();
     s.ops.gate_end(SERVICE_OPERATION_PRINTER_CONFIG, s.ops.ctx);
   }
+#ifdef PRINTER_CONTROL_MANUAL_POLL
   s.ops.link_tick(s.ops.now_ms(s.ops.ctx), s.ops.ctx);
+#endif
   printer_link_status_t link;
   if (!lock())
     return;
@@ -287,13 +325,25 @@ void printer_control_poll(void) {
       /* Disable, a fault or maintenance turned heating off in the runtime. */
       printer_monitor_stop(&s.monitor, PRINTER_MONITOR_END_HEATING_OFF);
     } else {
+      const uint64_t previous_permit = s.monitor.permit_until_ms;
+      const uint64_t previous_recovery = s.monitor.recovery_until_ms;
       printer_monitor_step(&s.monitor, &link, now);
-      if (s.monitor.phase == PRINTER_MONITOR_OFF)
+      if (s.monitor.phase == PRINTER_MONITOR_OFF) {
         (void)s.ops.monitor_end(
             printer_monitor_end_disables_heating(s.monitor.last_end), 0, NULL, 0, s.ops.ctx);
-      else if (s.ops.monitor_permit(s.monitor.phase, permit_for(now), s.ops.ctx) ==
-               ESP_ERR_INVALID_STATE)
-        printer_monitor_stop(&s.monitor, PRINTER_MONITOR_END_HEATING_OFF);
+      } else {
+        const esp_err_t permit_result = s.ops.monitor_permit(
+            s.monitor.phase, s.monitor.permit_until_ms, &link, s.ops.ctx);
+        if (permit_result == ESP_ERR_INVALID_STATE) {
+          printer_monitor_stop(&s.monitor, PRINTER_MONITOR_END_HEATING_OFF);
+        } else if (permit_result != ESP_OK) {
+          /* Recovery can use the deadlines the runtime already authorized. */
+          if (s.monitor.permit_until_ms > previous_permit)
+            s.monitor.permit_until_ms = previous_permit;
+          if (s.monitor.recovery_until_ms > previous_recovery)
+            s.monitor.recovery_until_ms = previous_recovery;
+        }
+      }
     }
   }
   publish(&heat, now);

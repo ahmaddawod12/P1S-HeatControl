@@ -2,35 +2,29 @@
 
 For current Firebase firmware, use the signed-in hosted dashboard for live
 readings and supported commands. Verify that `192.168.4.1` serves Wi-Fi setup
-while disconnected and pairing while connected and unpaired. Confirm the
+while disconnected and shows the pairing PIN while connected and unpaired. Confirm the
 hotspot closes after pairing and stays off during a Firebase outage with
-Wi-Fi still connected. LAN dashboard, REST/SSE and dashboard OTA checks below
-preserve results for earlier firmware.
+Wi-Fi still connected.
 [Firebase bench verification](../cloud/README.md#deploy-to-a-firebase-test-project)
 
-Printer integration status (2026-11-08): **Monitor P1S** replaces Preheat &
-Resume (see the [Monitor P1S design](superpowers/specs/2026-11-07-monitor-p1s-design.md)).
-The Firebase bench below records live monitoring with the relay contacts
-unloaded. Heated trials remain pending.
-Earlier monitoring observations are recorded in
-[printer qualification](printer-integration-qualification.md). Complete the
-original relay/sensor stages before heated testing.
+The Firebase bench records live monitoring with the relay contacts unloaded.
+Complete the relay and sensor stages before heated testing.
 
-## Optional printer integration — pending
+## Optional printer integration
 
 - [ ] Record actual P1S firmware, Bambu Studio version and explicit board/port authorization. The printer stays in normal cloud mode; no Developer Mode or time server.
-- [ ] Prove verified TLS monitoring, the reported `printer_state`, and a steady `reconnects` count while Bambu Studio sends a file to the printer.
+- [ ] Pair the controller, open **Configure printer** on the owner dashboard, save the P1S details, and wait for **Applied**. Reopen the form and check that it shows the saved IP and serial with an empty access code field. Save again with the field blank and verify the printer reconnects using the saved code.
+- [ ] While Bambu Studio sends a file to the printer, verify that **Connection** stays **Connected** in the dashboard's **Printer** panel and that **Print state** follows the printer.
 - [ ] With relay loads disconnected, verify that a leftover FINISH waits for the next print, PAUSE holds the heater and fan off, RUNNING allows heating, and FINISH or FAILED ends a watched session.
-- [ ] Prove connection loss holds the heater off and recovery brings it back; prove the 60-minute no-print timeout.
+- [ ] With the relay loads disconnected and heat demand present, briefly interrupt the printer link during a watched print. Verify both outputs can stay on while the permit is active and a fresh RUNNING report restores normal monitoring.
+- [ ] Keep the link down during a watched print. Verify both outputs are off by the earliest of five minutes of recovery, five minutes since the last report, and the last estimated finish if available. Repeat near the estimated finish to verify the earlier cutoff. Once the permit expires, verify both outputs stay off until a recognized state allows heating.
+- [ ] Verify the 60-minute no-print timeout disables heating, including when the printer is unavailable.
 - [ ] Prove Disable, a fault, maintenance and a settings change end monitoring, and that pressing Monitor P1S again keeps heating.
-- [ ] Run the native Unity/API cases on an explicitly selected authorized board, including four SSE clients.
-- [ ] Measure heap/largest-block and task-stack margins with TLS, maximum reports, SSE/polling and idle OTA suspension.
-- [ ] Power-cycle the controller with the loads disconnected. A session waiting for a print may resume once valid sensor samples and a fresh printer report arrive. A session already watching a print ends at reboot. Verify that the relay stays off even when the first fresh report shows RUNNING, including when a different print started during the outage.
+- [ ] Run the native Unity cases on the commissioned board.
+- [ ] Measure heap and task-stack margins while Firebase and the printer connection are active.
+- [ ] With the relay loads disconnected, power-cycle the controller once while waiting for a print and again while watching one. Verify that each reboot ends Monitor P1S and leaves the relay off, even if the first fresh report shows RUNNING for a different print. Confirm that a new session requires **Enable heat** followed by **Start Monitor P1S**.
 - [ ] Power-cycle again after disabling heating. Verify that the relay stays off and the saved printer reconnects.
 - [ ] After unloaded-relay tests pass, supervise a heated print with Monitor P1S through the end of the print and confirm the heater and fan switch off together.
-
-Use the detailed evidence matrix in
-[printer integration qualification](printer-integration-qualification.md).
 
 ### Firebase USB bench, 2026-11-26
 
@@ -111,6 +105,14 @@ with the fix. The full 143-case host suite passed. The updated pilot booted,
 reconnected to Firebase and subscribed to the P1S with both outputs off.
 A regular printer report then restored the Printing state.
 
+### Firebase command latency, 2026-11-27
+
+On the USB-flashed pilot, the controller began processing complete command
+events as soon as the stream delivered them. Three requests per build set the
+existing 60 °C target with heating and Monitor P1S off and both relay loads
+disconnected. The median time from the Firebase queue entry to the published
+controller result fell from 3.29 seconds to 2.00 seconds.
+
 Work through the stages **in order**. Record a pass or fail with the date and
 your initials for every line. A stage that fails stops commissioning — fix the
 cause and restart that stage before moving on.
@@ -120,8 +122,7 @@ unloaded. Heater integration begins in stage 6.
 
 ## Recorded configuration
 
-Fill this in before starting. Repeat sensor and heater commissioning after the
-DS18B20 change; earlier NTC results below are historical, not DS18B20 validation.
+Record the current sensor and heater configuration before starting.
 
 | Item | Value |
 |---|---|
@@ -138,9 +139,8 @@ DS18B20 change; earlier NTC results below are historical, not DS18B20 validation
 | Heater and fan relay output | GPIO16 |
 | Relay polarity (`CONFIG_P1S_RELAY_ACTIVE_LOW`) | |
 | Wi-Fi SSID (`CONFIG_P1S_WIFI_SSID`) | |
-| DS18B20 calibration offset (°C) | Starts at 0 after NTC migration |
+| DS18B20 calibration offset (°C) | Version 1 starts at 0 |
 | DATA pull-up to 3.3 V measured (Ω) | Verify adapter resistor; add 4.7 kΩ if absent |
-| Old NTC divider / 100 nF capacitor | Disconnected from the new DATA circuit |
 | Fan label current (A) | |
 | 5 V supply rating (A) | |
 | Reference thermometer make/model | |
@@ -270,19 +270,6 @@ after the output first switches off.
 | 8.6 | Dashboard during outage | Shows disconnected, keeps last measurement | | |
 | 8.7 | Setup hotspot while Wi-Fi is unavailable | `P1S-Heat-Setup-<board ID>` serves Wi-Fi setup at `192.168.4.1`. | | |
 
-## Wi-Fi settings commissioning — 1.0.5, loads disconnected
-
-| # | Check | Observed / remaining |
-|---|---|---|
-| W.1 | Generic startup without saved credentials | AP enabled at 925 ms; HTTP at 955 ms; no panic during 12-second serial probe |
-| W.2 | Saved network unavailable for 30 seconds | Exact boundary and repeated failures pass host tests; actual RF/client timing pending |
-| W.3 | Visible fields, exact spaces and persistent replacement | Browser and native storage/HTTP cases pass; live hotspot client Save pending |
-| W.4 | Wrong password correction, same page and no reboot | PC AP association canceled; original network/configuration restored. Owner takes over manual client test |
-| W.5 | Station recovery and hotspot shutdown | Same-network Save kept STA connected and closed AP at 10.66 s without reboot; recovery after a wrong password still pending |
-| W.6 | Wi-Fi versus OTA/trial admission | Real atomic race tests and native firmware admission pass |
-| W.7 | Board restoration after native/startup tests | Signed confirmed 1.0.4 and original configuration restored, flash hash verified; original Wi-Fi, target 60 °C, fault latched and both outputs off read back |
-| W.8 | Signed 1.0.5 installation through OTA | Approved public assets anonymously verified; 1.0.4 → 1.0.5 installed and confirmed in 38.61 s; saved Wi-Fi/target retained, outputs off |
-
 ## Stage 9 — Power interruption during manual heating
 
 | # | Check | Expected | Result | Date / initials |
@@ -307,36 +294,23 @@ after the output first switches off.
 | 10.4 | Over-temperature fault not triggered | No latched `overtemperature` | | |
 | 10.5 | Dashboard warning above 60 °C | Visible and persistent | | |
 
-## OTA commissioning history — loads disconnected
+## OTA bench
 
-Run this section after the software/low-voltage checks and before accepting OTA
-for an enclosed printer. See [the release guide](ota-release-guide.md) for the
-personal signed bootstrap and generic release procedure. These checks are in
-progress; consult the implementation status for measured results.
+Run these checks with the relay contacts unloaded.
+[USB setup and release guide](ota-release-guide.md)
 
-| # | Check | Expected | Result | Date / initials |
-|---|---|---|---|---|
-| O.1 | Install signed `1.0.0` USB bootstrap | Both GPIOs inactive throughout; local trial confirms within 120 s | Signed USB write/hash and local health passed; GPIO levels not probed | 2026-10-25 / Codex |
-| O.2 | Record target/calibration; power cycle | Saved values and Wi-Fi retained; heating disabled | Passed: 55.5 / −1.25 and exact Wi-Fi read back after all OTA/fault tests; original 60 / 0 restored and read back | 2026-10-25 / Codex |
-| O.3 | Publish compatible signed `1.0.3`; press Update once | One attempt; heater off promptly; fan cooldown completes before writing | 1.0.0 → 1.0.3 confirmed; duplicate 409; cooldown verified by runtime tests, live board already inhibited by sensor fault | 2026-10-25 / Codex |
-| O.4 | Try enable, target save, manual fan and fault acknowledge during maintenance | Rejected; no saved target change; Disable remains available | Passed: blocked controls 409, Disable 204, target unchanged | 2026-10-25 / Codex |
-| O.5 | Observe flash, reboot and trial with relay indicators/logic probe | No heater pulse; correct version after confirmation; heating remains disabled | Correct version/API disabled outputs passed; owner saw indicators off during power cut/restart; full GPIO trace pending | 2026-10-25 / Codex + owner |
-| O.6 | Install signed `1.0.4` | Other slot direction passes; credentials/target/calibration retained | Passed: 1.0.3 at 0x210000 → 1.0.4 at 0x20000; both SDK slots VALID; settings/Wi-Fi retained | 2026-10-25 / Codex |
-| O.7 | Interrupt Wi-Fi and power during a download | Previous confirmed image boots; clear failure/interrupted result; no automatic retry | USB power cut and RTS reset passed; deliberate Wi-Fi interruption pending | 2026-10-25 / Codex + owner |
-| O.8 | Try altered, unsigned, wrong-key or incompatible controlled candidate | Rejected before activation; previous image remains selected | Host/package/transfer checks pass; physical flash rejection pending | |
-| O.9 | Controlled candidate fails trial HTTP/runtime health or stalls startup | Watchdog/deadline causes rollback; dashboard returns; no repeat loop | Passed: unconfirmed reset, 22.6 s startup watchdog and 122.8 s missing-HTTP deadline all returned to 1.0.3; dashboard restored | 2026-10-25 / Codex |
-| O.10 | Existing sensor fault and four SSE clients during trial | Safe responsive local service remains recoverable | Passed: four real streams observed while 1.0.4 was pending, then confirmed; sensor fault latched, outputs disabled | 2026-10-25 / Codex |
-| O.11 | Router outage after a confirmed update | Normal regulation continues; no rollback | Host policy passes; physical regulation/outage test pending | |
-| O.12 | Lost response/stale dashboard around accepted update | No automatic POST retry or duplicate worker; version/rollback shown accurately | Passed: one worker, reboot version reload, interruption and rollback messages, no automatic retry | 2026-10-25 / Codex |
-| O.13 | Restore normal signed build after all fault injection | No deliberate faults or personal credentials in public assets | Passed: final public 1.0.4 installed by real OTA; no local fault hook or setup credentials in the published application | 2026-10-25 / Codex |
+| Check | Expected | Result |
+|---|---|---|
+| Install and confirm a signed update from the dashboard | The controller boots the new image in the inactive slot, retains pairing and settings, reconnects to the printer, and keeps both outputs off. | |
+| Interrupt Wi-Fi or power during download | The controller keeps the previous confirmed image available and reports the interrupted update. | |
+| Try a controlled unsigned or incompatible image | Verification stops the update before activation. | |
+| Start a controlled candidate that fails its boot checks | The previous confirmed image boots and the dashboard recovers. | |
 
 ## Sign-off
 
 | Item | Value |
 |---|---|
-| All stages passed | No; OTA core checks above passed, remaining physical commissioning rows stay open |
-| Outstanding issues | Sensor input reports short/over-temperature faults; GPIO trace, deliberate Wi-Fi interruption/regulation outage and physical bad-image rejection remain open |
+| All stages passed | |
+| Outstanding issues | |
 | Commissioned by | |
 | Date completed | |
-
-Tag the release only after this page is complete.

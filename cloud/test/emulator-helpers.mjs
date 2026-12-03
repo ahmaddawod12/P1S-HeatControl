@@ -91,11 +91,14 @@ export function database(path, user, method = 'GET', data) {
 export function telemetry(overrides = {}) {
   return {
     schemaVersion: 1, updatedAt: { '.sv': 'timestamp' }, name: 'Enclosure P1S',
-    firmwareVersion: '1.0.1', state: 'heating', fault: 'none',
-    targetC: 60, calibrationOffsetC: 0, temperatureValid: true, temperatureC: 52.4,
+    firmwareVersion: '1.0.0', state: 'heating', fault: 'none',
+    targetC: 60, restartC: (overrides.targetC ?? 60) - 1,
+    calibrationOffsetC: 0, temperatureValid: true, temperatureC: 52.4,
     heatEnabled: true, heaterOn: true, fanOn: true, printerConfigured: true,
     canMonitor: true, printerConnected: true, printerStateKnown: true, printerState: 3,
-    monitorPhase: 0, updatePhase: 0, updateResult: 0, updateReceived: 0, updateTotal: 0,
+    printerLinkFailure: 0,
+    monitorPhase: 0, monitorHold: 0, monitorEnd: 0, monitorWaitMs: 0, monitorRecoveryMs: 0,
+    canUpdate: false, updatePhase: 0, updateResult: 0, updateReceived: 0, updateTotal: 0,
     commandReady: true, sessionId: '0123456789abcdef0123456789abcdef', ...overrides,
   };
 }

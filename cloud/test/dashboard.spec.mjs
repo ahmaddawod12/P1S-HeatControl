@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
-import { createHash } from 'node:crypto';
-import { confirmPairing, database, databaseUrl, enroll, jsonRequest, pair, passwordAccount, receipt, runId, signInDevice, telemetry } from './emulator-helpers.mjs';
+import { createDecipheriv, createECDH, createHash, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
+import { call, confirmPairing, database, databaseUrl, enroll, jsonRequest, pair, passwordAccount, receipt, runId, signInDevice, telemetry } from './emulator-helpers.mjs';
 
 test('a claimed code stops showing as waiting when the controller misses its pairing deadline', async ({ page }) => {
   const owner = await passwordAccount(`expired-pairing-${runId()}`);
@@ -70,7 +70,7 @@ test('pair a browser account, control a device and render confirmed and missing 
   expect(poll.status).toBe(200);
   const id = poll.data.deviceUid;
   const device = await signInDevice(poll.data.customToken);
-  expect((await confirmPairing(device)).status).toBe(204);
+  expect((await confirmPairing(device, randomBytes(32).toString('hex'))).status).toBe(204);
   await expect(page.locator('#last-seen')).toHaveText('Waiting for first update');
   await expect(page.locator('#pairing-status')).toBeHidden();
   const path = `devices/${id}`;
@@ -165,7 +165,7 @@ test('one owner can pair multiple controllers and keep their controls and result
   expect(poll.data.deviceUid).not.toBe(first.uid);
   const secondPath = `devices/${poll.data.deviceUid}`;
   const second = await signInDevice(poll.data.customToken);
-  expect((await confirmPairing(second)).status).toBe(204);
+  expect((await confirmPairing(second, randomBytes(32).toString('hex'))).status).toBe(204);
   const secondReading = telemetry({
     boardId: '7C87CE01020B', temperatureC: 43, targetC: 48, sessionId: 'fedcba9876543210fedcba9876543210',
   });
@@ -202,7 +202,7 @@ test('one owner can pair multiple controllers and keep their controls and result
   const targetResult = `${firstPath}/results/${target.id}`;
   expect((await database(targetResult, second, 'PUT', receipt(target.id))).status).toBe(401);
   expect((await database(targetResult, first.credentials, 'PUT', receipt(target.id))).status).toBe(200);
-  expect((await database(`${firstPath}/latest`, first.credentials, 'PUT', { ...firstReading, targetC: 55 })).status).toBe(200);
+  expect((await database(`${firstPath}/latest`, first.credentials, 'PUT', { ...firstReading, targetC: 55, restartC: 54 })).status).toBe(200);
   await expect(results).toHaveCount(1);
   await expect(results).toContainText('Disable heat');
   await expect(results).toContainText('Pending');
@@ -453,7 +453,9 @@ test('a delayed Enable cannot cross into a replacement command session', async (
   const { uid, credentials } = await enroll(owner);
   const path = `devices/${uid}`;
   const initial = telemetry({ state: 'idle', heatEnabled: false, heaterOn: false, fanOn: false });
-  expect((await database(`${path}/latest`, credentials, 'PUT', { ...initial, restorePending: true })).status).toBe(200);
+  expect((await database(`${path}/latest`, credentials, 'PUT', {
+    ...initial, state: 'fault', fault: 'restart_lockout',
+  })).status).toBe(200);
 
   const incoming = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -473,10 +475,10 @@ test('a delayed Enable cannot cross into a replacement command session', async (
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   const enable = page.getByRole('button', { name: 'Enable heat', exact: true });
   const results = page.locator('#command-results li').filter({ hasText: 'Enable heat' });
-  await expect(page.locator('#heat-mode')).toHaveText('Heating recovery pending');
+  await expect(page.getByRole('button', { name: 'Acknowledge fault' })).toBeEnabled();
   await expect(enable).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Disable heat', exact: true })).toBeEnabled();
-  expect((await database(`${path}/latest`, credentials, 'PUT', { ...initial, restorePending: false })).status).toBe(200);
+  expect((await database(`${path}/latest`, credentials, 'PUT', initial)).status).toBe(200);
   await expect(page.locator('#heat-mode')).toHaveText('Heating disabled');
   await enable.click();
   const original = await incoming.promise;
@@ -494,6 +496,266 @@ test('a delayed Enable cannot cross into a replacement command session', async (
   await expect(results.first()).toContainText('Pending');
   const inbox = (await database(`${path}/commands`, credentials)).data;
   expect(Object.values(inbox)).toEqual([expect.objectContaining({ type: 'heat.enable', sessionId })]);
+});
+
+test('shows monitor countdowns, holds and outcomes', async ({ page }) => {
+  const owner = await passwordAccount(`browser-monitor-${runId()}`);
+  const { uid, credentials } = await enroll(owner);
+  const path = `devices/${uid}`;
+  const boardId = '7C87CE01020A';
+  const publish = async fields => {
+    const latest = telemetry({ boardId, ...fields });
+    expect((await database(`${path}/latest`, credentials, 'PUT', latest)).status).toBe(200);
+  };
+  await publish({ monitorPhase: 1, monitorWaitMs: 3_599_000 });
+  await page.clock.install();
+  await page.goto('/');
+  await page.getByLabel('Email', { exact: true }).fill(owner.email);
+  await page.getByLabel('Password', { exact: true }).fill(owner.password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  const monitorDetail = page.locator('#monitor-detail');
+  await expect(monitorDetail).toHaveText(/\d+:\d\d left to start a print/);
+  const initialCountdown = await monitorDetail.innerText();
+  await page.clock.fastForward(3_000);
+  await expect(monitorDetail).not.toHaveText(initialCountdown);
+  await expect(page.locator('#freshness')).toHaveText('Online');
+
+  await publish({ monitorPhase: 1, monitorWaitMs: 3_590_000, monitorRecoveryMs: 50_000,
+    printerConnected: false, printerStateKnown: false, printerState: 0 });
+  await expect(monitorDetail).toHaveText(/Printer link lost · \d+:\d\d of recovery left · \d+:\d\d left to start a print/);
+
+  await publish({ monitorPhase: 2, monitorHold: 4, heaterOn: false, fanOn: false });
+  await expect(monitorDetail).toHaveText('Heat held · waiting to verify this print');
+  await expect(page.locator('#heater')).toHaveText('Off');
+
+  await publish({ monitorEnd: 8, heatEnabled: false, heaterOn: false, fanOn: false });
+  await expect(monitorDetail).toHaveText('Different print detected · monitoring ended');
+
+  await publish({ monitorEnd: 8 });
+  await expect(page.locator('#heater')).toHaveText('On');
+  await expect(monitorDetail).toHaveText('Different print detected · monitoring ended');
+
+  await page.clock.fastForward(46_000);
+  await expect(page.locator('#freshness')).toHaveText('Stale');
+  await expect(page.locator('#heater')).toHaveText('Last reported on');
+  await expect(monitorDetail).toBeHidden();
+});
+
+test('the owner dashboard encrypts printer settings and waits for the controller save', async ({ page }) => {
+  const owner = await passwordAccount(`browser-printer-${runId()}`);
+  const { uid, credentials } = await enroll(owner);
+  const path = `devices/${uid}`;
+  const controller = createECDH('prime256v1');
+  const publicKey = controller.generateKeys().toString('base64');
+  const publish = async printerConfig => {
+    const configured = printerConfig.accessCodeSet;
+    expect((await database(`${path}/latest`, credentials, 'PUT', telemetry({
+      printerConfigured: configured, printerConnected: configured, printerConfig,
+    }))).status).toBe(200);
+  };
+  await publish({ publicKey, ipv4: '', serial: '', enabled: false, accessCodeSet: false, revision: 0 });
+  await page.clock.install();
+  await page.goto('/');
+  await page.getByLabel('Email', { exact: true }).fill(owner.email);
+  await page.getByLabel('Password', { exact: true }).fill(owner.password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+
+  const open = page.getByRole('button', { name: 'Configure printer', exact: true });
+  await open.click();
+  const dialog = page.getByRole('dialog', { name: 'Configure printer' });
+  const ipv4 = dialog.getByLabel('Printer IPv4 address');
+  const serial = dialog.getByLabel('Printer serial number');
+  const code = dialog.getByLabel('Printer LAN access code');
+  const connect = dialog.getByLabel('Connect to this printer');
+  const save = dialog.getByRole('button', { name: 'Save printer' });
+  const settings = { ipv4: '192.168.1.40', serial: 'P1S123', enabled: true };
+  const accessCode = 'TestLAN123';
+  await expect(code).toHaveAttribute('required', '');
+  await expect(connect).toBeChecked();
+  await ipv4.fill(settings.ipv4);
+  await serial.fill(settings.serial);
+  await code.fill(accessCode);
+  await save.click();
+  const tracked = page.locator('#command-results li').filter({ hasText: 'Save printer settings' });
+  await expect(tracked).toContainText('Pending', { timeout: 30_000 });
+  await expect(dialog).toBeHidden();
+  const [queued] = Object.values((await database(`${path}/commands`, credentials)).data);
+  expect(queued.type).toBe('printer.configure');
+  expect(queued.payload).toEqual({ ...settings, expectedRevision: 0, sealedAccessCode: expect.any(String) });
+  expect(JSON.stringify(queued)).not.toContain(accessCode);
+
+  const packet = Buffer.from(queued.payload.sealedAccessCode, 'base64');
+  const iv = packet.subarray(65, 77);
+  const key = hkdfSync('sha256', controller.computeSecret(packet.subarray(0, 65)), iv, 'p1s-printer-config-v1', 16);
+  const decipher = createDecipheriv('aes-128-gcm', key, iv);
+  decipher.setAAD(Buffer.from(`1|${settings.ipv4}|${settings.serial}|0`));
+  decipher.setAuthTag(packet.subarray(-16));
+  expect(Buffer.concat([decipher.update(packet.subarray(77, -16)), decipher.final()]).toString()).toBe(accessCode);
+
+  expect((await database(`${path}/results/${queued.id}`, credentials, 'PUT', receipt(queued.id))).status).toBe(200);
+  await expect(tracked).toContainText('Refreshing settings');
+  await expect(open).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Disable heat', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Set calibration', exact: true })).toBeEnabled();
+  await publish({ ...settings, publicKey, accessCodeSet: true, revision: 1 });
+  await expect(tracked).toContainText('Applied');
+  await expect(page.locator('#printer-connection')).toHaveText('Connected');
+  await open.click();
+  await expect(ipv4).toHaveValue(settings.ipv4);
+  await expect(serial).toHaveValue(settings.serial);
+  await expect(code).toHaveValue('');
+  await expect(code).not.toHaveAttribute('required', '');
+  await serial.fill('P1S456');
+  await expect(code).toHaveAttribute('required', '');
+  await serial.fill(settings.serial);
+  await connect.uncheck();
+  await save.click();
+  await expect(tracked.first()).toHaveText(/Pending/);
+  const [updated] = Object.values((await database(`${path}/commands`, credentials)).data);
+  expect(updated.id).not.toBe(queued.id);
+  expect(updated.payload).toEqual({ ...settings, enabled: false, expectedRevision: 1 });
+
+  expect((await database(`${path}/results/${updated.id}`, credentials, 'PUT', receipt(updated.id))).status).toBe(200);
+  await expect(tracked.first()).toContainText('Refreshing settings');
+  await page.clock.fastForward(31_000);
+  await expect(tracked.first()).toContainText('Waiting for updated controller readings.');
+  await expect(page.locator('#freshness')).toHaveText('Online');
+  await expect(open).toBeDisabled();
+  await publish({ ...settings, publicKey, enabled: false, accessCodeSet: true, revision: 2 });
+  await expect(tracked.first()).toContainText('Applied');
+  await expect(open).toBeEnabled();
+  await open.click();
+  await expect(ipv4).toHaveValue(settings.ipv4);
+  await expect(connect).not.toBeChecked();
+});
+
+test('a printer settings form opened in a second tab cannot overwrite a newer save', async ({ page, browser, baseURL }) => {
+  const owner = await passwordAccount(`browser-printer-tabs-${runId()}`);
+  const { uid, credentials } = await enroll(owner);
+  const path = `devices/${uid}`;
+  const initial = { publicKey: createECDH('prime256v1').generateKeys('base64'), ipv4: '192.168.1.40',
+    serial: 'P1S123', enabled: true, accessCodeSet: true, revision: 0 };
+  const publish = async printerConfig => {
+    expect((await database(`${path}/latest`, credentials, 'PUT', telemetry({ printerConfig }))).status).toBe(200);
+  };
+  await publish(initial);
+  const second = await browser.newPage({ baseURL });
+  try {
+    async function openForm(tab) {
+      await tab.goto('/');
+      await tab.getByLabel('Email', { exact: true }).fill(owner.email);
+      await tab.getByLabel('Password', { exact: true }).fill(owner.password);
+      await tab.getByRole('button', { name: 'Sign in', exact: true }).click();
+      const control = tab.getByRole('button', { name: 'Configure printer', exact: true });
+      await control.click();
+      const dialog = tab.getByRole('dialog', { name: 'Configure printer' });
+      return { control, dialog, ip: dialog.getByLabel('Printer IPv4 address'),
+        save: dialog.getByRole('button', { name: 'Save printer' }) };
+    }
+    const [firstForm, secondForm] = await Promise.all([openForm(page), openForm(second)]);
+    await expect(secondForm.ip).toHaveValue(initial.ipv4);
+    const changed = { ...initial, ipv4: '192.168.1.41', revision: 1 };
+    await firstForm.ip.fill(changed.ipv4);
+    await firstForm.save.click();
+    await expect(page.locator('#command-results li').first()).toContainText('Pending');
+    const [current] = Object.values((await database(`${path}/commands`, credentials)).data);
+    expect(current.payload).toMatchObject({ expectedRevision: 0, ipv4: changed.ipv4 });
+    expect((await database(`${path}/results/${current.id}`, credentials, 'PUT', receipt(current.id))).status).toBe(200);
+    await expect(page.locator('#command-results li').first()).toContainText('Refreshing settings');
+    await publish(changed);
+
+    await expect(secondForm.dialog.locator('#printer-config-error')).toHaveText(/Printer settings changed/);
+    await expect(secondForm.ip).toHaveValue(initial.ipv4);
+    await expect(secondForm.save).toBeDisabled();
+    await secondForm.dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await secondForm.control.click();
+    await expect(secondForm.ip).toHaveValue(changed.ipv4);
+    await secondForm.dialog.getByLabel('Connect to this printer').uncheck();
+    await expect(secondForm.save).toBeEnabled();
+    await secondForm.save.click();
+    await expect(second.locator('#command-results li').first()).toContainText('Pending');
+    const [saved] = Object.values((await database(`${path}/commands`, credentials)).data);
+    expect(saved.payload).toEqual({ expectedRevision: 1, ipv4: changed.ipv4, serial: changed.serial, enabled: false });
+  } finally {
+    await second.close();
+  }
+});
+
+test('the dashboard shows printer connection progress and reported failures', async ({ page }) => {
+  const owner = await passwordAccount(`browser-printer-link-${runId()}`);
+  const { uid, credentials } = await enroll(owner);
+  const publish = async fields => {
+    expect((await database(`devices/${uid}/latest`, credentials, 'PUT', telemetry({
+      printerConnected: false, printerStateKnown: false, printerState: 0, ...fields,
+    }))).status).toBe(200);
+  };
+  await publish({});
+  await page.goto('/');
+  await page.getByLabel('Email', { exact: true }).fill(owner.email);
+  await page.getByLabel('Password', { exact: true }).fill(owner.password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+
+  const link = page.locator('#printer-connection');
+  await expect(link).toHaveText('Connecting');
+  for (const [printerLinkFailure, label] of [[1, 'Printer connection failed'], [2, 'LAN login rejected'],
+    [3, 'Printer certificate rejected'], [4, 'Printer status subscription failed'], [5, 'Printer connection timed out']]) {
+    await publish({ printerLinkFailure });
+    await expect(link).toHaveText(label);
+  }
+  await publish({ printerConnected: true });
+  await expect(link).toHaveText('Connected · waiting for a printer report');
+  await expect(page.locator('#printer-state')).toHaveText('Unknown');
+  await publish({ printerConnected: true, printerStateKnown: true, printerState: 3 });
+  await expect(link).toHaveText('Connected');
+  await expect(page.locator('#printer-state')).toHaveText('Printing');
+});
+
+test('enrolled pilots keep telemetry and Disable through the Version 1 rollout', async ({ page }) => {
+  const owner = await passwordAccount(`pilot-cutover-${runId()}`);
+  const { uid, credentials } = await enroll(owner);
+  const path = `devices/${uid}`;
+  const pilot = telemetry({
+    firmwareVersion: '1.0.1', restorePending: false, state: 'heating',
+    heatEnabled: true, heaterOn: true, fanOn: true, canUpdate: undefined,
+    printerLinkFailure: undefined, monitorHold: undefined, monitorEnd: undefined,
+    monitorWaitMs: undefined, monitorRecoveryMs: undefined,
+  });
+  expect((await database(`${path}/latest`, credentials, 'PUT', pilot)).status).toBe(200);
+  await page.goto('/');
+  await page.getByLabel('Email', { exact: true }).fill(owner.email);
+  await page.getByLabel('Password', { exact: true }).fill(owner.password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+
+  const stop = page.getByRole('button', { name: 'Disable heat', exact: true });
+  const setTarget = page.getByRole('button', { name: 'Set target', exact: true });
+  await expect(page.locator('#freshness')).toHaveText('Pilot firmware');
+  await expect(page.locator('#heater')).toHaveText('On');
+  await expect(setTarget).toBeDisabled();
+  await expect(stop).toBeEnabled();
+
+  const setting = await call('issueCommand', {
+    deviceUid: uid, requestId: randomUUID(), type: 'heat.setTarget', payload: { targetC: 62 },
+    disableRevision: 0, sessionId: pilot.sessionId,
+  }, owner);
+  expect(setting.status).toBe(400);
+  expect(setting.data.error.message).toContain('Pilot firmware');
+  expect((await database(`${path}/commands`, credentials)).data).toBeNull();
+
+  await stop.click();
+  const result = page.locator('#command-results li').filter({ hasText: 'Disable heat' });
+  await expect(result).toContainText('Pending');
+  const [queued] = Object.values((await database(`${path}/commands`, credentials)).data);
+  expect(queued).toMatchObject({ type: 'heat.disable', sessionId: pilot.sessionId });
+  expect((await database(`${path}/results/${queued.id}`, credentials, 'PUT', receipt(queued.id))).status).toBe(200);
+  expect((await database(`${path}/latest`, credentials, 'PUT', {
+    ...pilot, state: 'idle', heatEnabled: false, heaterOn: false, fanOn: false,
+  })).status).toBe(200);
+  await expect(result).toContainText('Applied');
+  await expect(page.locator('#heater')).toHaveText('Off');
+
+  expect((await database(`${path}/latest`, credentials, 'PUT', telemetry({ firmwareVersion: '1.0.0' }))).status).toBe(200);
+  await expect(page.locator('#freshness')).toHaveText('Online');
+  await expect(setTarget).toBeEnabled();
 });
 
 test('fresh readings allow Disable before a control session is ready', async ({ page }) => {

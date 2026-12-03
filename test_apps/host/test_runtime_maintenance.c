@@ -189,7 +189,7 @@ static void saved_heat_requires_acknowledgement(heat_mode_t mode)
     const uint64_t boot_started = now_ms();
     assert(app_runtime_start() == ESP_OK);
     const app_status_t status = wait_status(true, false, 4000);
-    assert(status.fault == HEAT_FAULT_RESTART_LOCKOUT && !status.enabled && !status.restore_pending);
+    assert(status.fault == HEAT_FAULT_RESTART_LOCKOUT && !status.enabled && !status.heater_on);
     while (now_ms() - boot_started < 5500U) {
         assert(!atomic_load(&heater));
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -283,7 +283,7 @@ static void fresh_enable_after_reboot_waits_five_seconds(void)
 
     const uint64_t boot_started = now_ms();
     start_with_recovery(atomic_load(&saved_heat_mode), true);
-    assert(!wait_status(true, false, 4000).restore_pending);
+    assert(!wait_status(true, false, 4000).enabled);
     assert(app_runtime_set_enabled_until(true, now_ms() + 1000U) == ESP_OK);
     assert(!atomic_load(&heater));
     (void) wait_status(true, true, 7000);
@@ -1168,7 +1168,7 @@ static void rejected_enable_stays_off_when_relay_recovers(void)
 
     app_status_t status;
     app_runtime_get_status(&status);
-    assert(!status.enabled && !status.heater_on && !status.restore_pending);
+    assert(!status.enabled && !status.heater_on);
     assert(atomic_load(&saved_heat_mode) == HEAT_MODE_OFF);
     atomic_store(&fail_output_on, false);
     vTaskDelay(pdMS_TO_TICKS(700));
@@ -1356,7 +1356,7 @@ static void expired_remote_enable_rolls_back(void)
     atomic_store(&saved_heat_mode, mode_at_power_cut);
     assert(app_runtime_start() == ESP_OK);
     const app_status_t restored = wait_status(true, false, 5000);
-    assert(!restored.enabled && !restored.restore_pending);
+    assert(!restored.enabled && !restored.heater_on);
     assert(restored.fault == HEAT_FAULT_RESTART_LOCKOUT);
     assert(atomic_load(&relay_activations) == activations);
     wait_saved_heat_mode(HEAT_MODE_LOCKOUT);
@@ -1445,17 +1445,55 @@ static void remote_disable_turns_off_during_mode_save(void)
 typedef struct {
     printer_monitor_phase_t phase;
     uint64_t permit_until_ms;
+    bool renew_only;
+    atomic_bool link_current;
 } requested_permit_t;
+
+static bool monitor_link_is_current(const void *ctx)
+{
+    const requested_permit_t *request = ctx;
+    return atomic_load(&request->link_current);
+}
+
+static void monitor_start_requires_current_link(void)
+{
+    start_with_recovery(HEAT_MODE_OFF, true);
+    (void) wait_status(true, false, 5000);
+    enable();
+    const unsigned writes = atomic_load(&heat_mode_saves);
+    requested_permit_t request = {.link_current = false};
+
+    assert(app_runtime_monitor_begin_if_current(PRINTER_MONITOR_WATCHING, now_ms() + 5000U, 0,
+                                                monitor_link_is_current, &request) == ESP_ERR_NOT_ALLOWED);
+    assert(app_runtime_monitor_begin_if_current(PRINTER_MONITOR_WATCHING, 0, 0,
+                                                monitor_link_is_current, &request) == ESP_ERR_NOT_ALLOWED);
+    assert(!app_runtime_monitor_active());
+    assert(atomic_load(&saved_heat_mode) == HEAT_MODE_MANUAL_PENDING);
+    assert(atomic_load(&heat_mode_saves) == writes);
+    assert(app_runtime_monitor_renew(PRINTER_MONITOR_WATCHING, now_ms() + 5000U) == ESP_ERR_INVALID_STATE);
+
+    atomic_store(&request.link_current, true);
+    assert(app_runtime_monitor_begin_if_current(PRINTER_MONITOR_WATCHING, now_ms() + 5000U, 0,
+                                                monitor_link_is_current, &request) == ESP_OK);
+    assert(app_runtime_monitor_phase() == PRINTER_MONITOR_WATCHING);
+    assert(atomic_load(&saved_heat_mode) == HEAT_MODE_MONITOR_WATCHING);
+    assert(app_runtime_monitor_end(true) == ESP_OK);
+    app_runtime_stop();
+}
 
 static void renew_blocked_monitor(void *arg)
 {
     const requested_permit_t *request = arg;
-    setter_result = app_runtime_monitor_permit(request->phase, request->permit_until_ms);
+    setter_result = request->renew_only
+        ? app_runtime_monitor_renew_if_current(request->phase, request->permit_until_ms,
+                                              monitor_link_is_current, request)
+        : app_runtime_monitor_permit_if_current(request->phase, request->permit_until_ms,
+                                               monitor_link_is_current, request);
     xSemaphoreGive(setter_done);
     vTaskDelete(NULL);
 }
 
-static void stalled_monitor_save_respects_permit(bool hold_now)
+static void stalled_monitor_save_respects_permit(bool hold_now, esp_err_t expected)
 {
     start_with_recovery(HEAT_MODE_OFF, true);
     (void) wait_status(true, false, 5000);
@@ -1471,9 +1509,12 @@ static void stalled_monitor_save_respects_permit(bool hold_now)
     requested_permit_t request = {
         .phase = PRINTER_MONITOR_WATCHING,
         .permit_until_ms = hold_now ? 0 : now_ms() + 5000U,
+        .renew_only = expected == ESP_ERR_TIMEOUT,
+        .link_current = !hold_now,
     };
     assert(xTaskCreate(renew_blocked_monitor, "phase_save", 4096, &request, 3, NULL) == pdPASS);
     assert(xSemaphoreTake(mode_save_entered, pdMS_TO_TICKS(1000)) == pdTRUE);
+    if (expected == ESP_ERR_NOT_ALLOWED) atomic_store(&request.link_current, false);
     if (hold_now) {
         /* A pause switches the relay off before the phase write even begins. */
         assert(!atomic_load(&heater));
@@ -1486,8 +1527,45 @@ static void stalled_monitor_save_respects_permit(bool hold_now)
     assert(xSemaphoreTake(setter_done, 0) == pdFALSE);
     xSemaphoreGive(mode_save_release);
     assert(xSemaphoreTake(setter_done, pdMS_TO_TICKS(1000)) == pdTRUE);
-    assert(setter_result == ESP_OK);
+    assert(setter_result == expected);
     assert(atomic_load(&saved_heat_mode) == HEAT_MODE_MONITOR_WATCHING);
+    if (expected != ESP_OK) {
+        assert(app_runtime_monitor_phase() == PRINTER_MONITOR_WATCHING);
+        assert(app_runtime_monitor_renew(PRINTER_MONITOR_WATCHING, now_ms() + 5000U) == ESP_ERR_TIMEOUT);
+        assert(!atomic_load(&heater));
+    }
+    if (expected == ESP_ERR_NOT_ALLOWED) {
+        atomic_store(&request.link_current, true);
+        assert(app_runtime_monitor_permit_if_current(PRINTER_MONITOR_WATCHING, now_ms() + 5000U,
+                                                     monitor_link_is_current, &request) == ESP_OK);
+    }
+    assert(app_runtime_monitor_end(true) == ESP_OK);
+    app_runtime_stop();
+}
+
+static void recovery_renewal_rechecks_link_after_save(void)
+{
+    start_with_recovery(HEAT_MODE_OFF, true);
+    (void) wait_status(true, false, 5000);
+    enable();
+    const uint64_t previous_permit = now_ms() + 2500U;
+    assert(app_runtime_monitor_begin(PRINTER_MONITOR_WAITING, previous_permit) == ESP_OK);
+
+    blocked_mode = HEAT_MODE_MONITOR_WATCHING;
+    mode_save_entered = xSemaphoreCreateBinary();
+    mode_save_release = xSemaphoreCreateBinary();
+    setter_done = xSemaphoreCreateBinary();
+    assert(mode_save_entered && mode_save_release && setter_done);
+    requested_permit_t request = {.phase = PRINTER_MONITOR_WATCHING,
+        .permit_until_ms = now_ms() + 5000U, .renew_only = true, .link_current = true};
+    assert(xTaskCreate(renew_blocked_monitor, "phase_save", 4096, &request, 3, NULL) == pdPASS);
+    assert(xSemaphoreTake(mode_save_entered, pdMS_TO_TICKS(1000)) == pdTRUE);
+    atomic_store(&request.link_current, false);
+    xSemaphoreGive(mode_save_release);
+    assert(xSemaphoreTake(setter_done, pdMS_TO_TICKS(1000)) == pdTRUE);
+    assert(now_ms() < previous_permit && setter_result == ESP_ERR_NOT_ALLOWED);
+    assert(wait_status(false, false, 3500).enabled);
+    assert(now_ms() >= previous_permit && !atomic_load(&heater));
     assert(app_runtime_monitor_end(true) == ESP_OK);
     app_runtime_stop();
 }
@@ -1601,7 +1679,6 @@ int main(int argc, char **argv)
 #endif
     if (argc == 2) {
         if (strcmp(argv[1], "monitor_recovery") == 0) monitored_heating_ends_on_restart();
-        else if (strcmp(argv[1], "legacy_mode_lockout") == 0) saved_heat_requires_acknowledgement(HEAT_MODE_MANUAL);
         else if (strcmp(argv[1], "startup_storage_lockout") == 0) startup_storage_fault_preserves_restart_lockout();
         else if (strcmp(argv[1], "durable_lockout_ack") == 0) restart_lockout_waits_for_off_commit();
         else if (strcmp(argv[1], "zero_target_relay_failure") == 0) zero_target_requires_relay_off();
@@ -1623,8 +1700,11 @@ int main(int argc, char **argv)
         else if (strcmp(argv[1], "remote_monitor_deadline") == 0) remote_monitor_stop_expires_at_runtime_lock();
         else if (strcmp(argv[1], "remote_monitor_cancel") == 0) interrupted_remote_monitor_stop_keeps_hold(false);
         else if (strcmp(argv[1], "remote_monitor_expiry") == 0) interrupted_remote_monitor_stop_keeps_hold(true);
-        else if (strcmp(argv[1], "monitor_save_expiry") == 0) stalled_monitor_save_respects_permit(false);
-        else if (strcmp(argv[1], "monitor_save_pause") == 0) stalled_monitor_save_respects_permit(true);
+        else if (strcmp(argv[1], "monitor_save_expiry") == 0) stalled_monitor_save_respects_permit(false, ESP_OK);
+        else if (strcmp(argv[1], "monitor_save_pause") == 0) stalled_monitor_save_respects_permit(true, ESP_OK);
+        else if (strcmp(argv[1], "monitor_save_renew_expiry") == 0) stalled_monitor_save_respects_permit(false, ESP_ERR_TIMEOUT);
+        else if (strcmp(argv[1], "monitor_save_link_loss") == 0) stalled_monitor_save_respects_permit(false, ESP_ERR_NOT_ALLOWED);
+        else if (strcmp(argv[1], "monitor_save_recovery_link_change") == 0) recovery_renewal_rechecks_link_after_save();
         else if (strncmp(argv[1], "ack_",4) == 0) acknowledgement_reports_controller_decision(argv[1]);
         else if (strcmp(argv[1], "calibration") == 0) calibration_applies_live_and_survives_restart();
         else if (strcmp(argv[1], "calibration_overtemp") == 0) calibration_enforces_overtemperature_without_new_sensor_sample();
@@ -1636,6 +1716,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[1], "save_failure") == 0) failed_save_releases_reservation_without_changing_target();
         else if (strcmp(argv[1], "save_maintenance") == 0) maintenance_waits_for_an_admitted_save_without_blocking_outputs();
         else if (strcmp(argv[1], "monitor_requires") == 0) monitor_requires_enabled_heating();
+        else if (strcmp(argv[1], "monitor_begin_link_loss") == 0) monitor_start_requires_current_link();
         else if (strcmp(argv[1], "monitor_permit") == 0) monitor_expired_permit_holds_heater();
         else if (strcmp(argv[1], "monitor_disable") == 0) monitor_disable_then_enable();
         else if (strcmp(argv[1], "monitor_disable_enable") == 0) monitor_disable_and_enable_in_one_iteration();

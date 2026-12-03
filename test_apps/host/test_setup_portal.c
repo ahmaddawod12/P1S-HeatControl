@@ -184,6 +184,9 @@ int main(void)
     assert(setup_portal_start(pairing_code) == ESP_OK && route_count == 5);
 
     assert(request(HTTP_GET, "/") == 200 && strcmp(response, wifi_page) == 0);
+    assert(request(HTTP_GET, "/printer") == 404);
+    assert(request(HTTP_GET, "/api/printer") == 404);
+    assert(request(HTTP_PUT, "/api/printer") == 404);
     assert(request(HTTP_GET, "/api/wifi") == 200 && strstr(response, "\"ssid\":\"home\""));
     assert(strcmp(response_board_id, "7C87CE01020A") == 0);
     assert(strstr(response, "\"pairing\":false"));
@@ -202,6 +205,9 @@ int main(void)
 
     mode = WIFI_SETUP_PAIRING;
     assert(request(HTTP_GET, "/") == 200 && strcmp(response, pairing_page) == 0);
+    assert(request(HTTP_GET, "/printer") == 404);
+    assert(request(HTTP_GET, "/api/printer") == 404);
+    assert(request(HTTP_PUT, "/api/printer") == 404);
     assert(request(HTTP_GET, "/wifi") == 200 && strcmp(response, wifi_page) == 0);
     assert(request(HTTP_GET, "/api/pairing") == 200 && strcmp(response, "test-code") == 0);
     assert(strcmp(response_board_id, "7C87CE01020A") == 0);

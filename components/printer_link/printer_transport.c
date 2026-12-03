@@ -74,12 +74,25 @@ static void maybe_subscribed(native_t *n) {
 }
 static void network_event(void *arg, esp_event_base_t base, int32_t id,
                           void *data) {
+  (void)arg;
   (void)data;
-  native_t *n = arg;
-  if ((base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) ||
-      (base == IP_EVENT &&
-       (id == IP_EVENT_STA_GOT_IP || id == IP_EVENT_STA_LOST_IP)))
-    printer_link_invalidate(n->epoch);
+  if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP)
+    printer_link_network_changed(true);
+  else if ((base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) ||
+           (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP))
+    printer_link_network_changed(false);
+}
+static printer_link_failure_t mqtt_failure(const esp_mqtt_error_codes_t *error) {
+  if (!error)
+    return PRINTER_LINK_FAILURE_CONNECTION;
+  if (error->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED &&
+      (error->connect_return_code == MQTT_CONNECTION_REFUSE_BAD_USERNAME ||
+       error->connect_return_code == MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED))
+    return PRINTER_LINK_FAILURE_LOGIN;
+  if (error->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT && error->esp_tls_cert_verify_flags)
+    return PRINTER_LINK_FAILURE_CERTIFICATE;
+  return error->error_type == MQTT_ERROR_TYPE_SUBSCRIBE_FAILED
+      ? PRINTER_LINK_FAILURE_SUBSCRIPTION : PRINTER_LINK_FAILURE_CONNECTION;
 }
 static void mqtt_event(void *arg, esp_event_base_t base, int32_t id,
                        void *data) {
@@ -88,14 +101,17 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id,
   esp_mqtt_event_handle_t event = data;
   if (!event || event->client != n->client || cancelled(n))
     return;
+  const uint32_t epoch = n->epoch;
   if (id == MQTT_EVENT_CONNECTED)
-    printer_link_event_connected(n->epoch);
-  else if (id == MQTT_EVENT_DISCONNECTED || id == MQTT_EVENT_ERROR)
-    printer_link_invalidate(n->epoch);
+    printer_link_event_connected(epoch);
+  else if (id == MQTT_EVENT_ERROR)
+    printer_link_event_failure(epoch, mqtt_failure(event->error_handle));
+  else if (id == MQTT_EVENT_DISCONNECTED)
+    printer_link_invalidate(epoch);
   else if (id == MQTT_EVENT_SUBSCRIBED) {
     if (event->error_handle &&
         event->error_handle->error_type == MQTT_ERROR_TYPE_SUBSCRIBE_FAILED) {
-      printer_link_invalidate(n->epoch);
+      printer_link_event_failure(epoch, PRINTER_LINK_FAILURE_SUBSCRIPTION);
       return;
     }
     atomic_store(&n->last_ack, event->msg_id);
@@ -110,7 +126,8 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id,
     if (event->data_len < 0 || event->current_data_offset < 0 ||
         event->total_data_len < 0) {
       printer_frame_clear(&n->frame);
-      printer_link_event_report_rejected(n->epoch);
+      if (!event->retain)
+        printer_link_event_report_rejected(epoch);
       return;
     }
     printer_fragment_t part = {.topic = event->topic,
@@ -119,17 +136,17 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id,
                                .len = (size_t)event->data_len,
                                .offset = (size_t)event->current_data_offset,
                                .total = (size_t)event->total_data_len,
-                               .epoch = n->epoch,
+                               .epoch = epoch,
                                .retained = event->retain};
     const char *json = NULL;
     size_t len = 0;
     printer_frame_result_t result =
         printer_frame_feed(&n->frame, &part, &json, &len);
     if (result == PRINTER_FRAME_COMPLETE) {
-      printer_link_event_report(n->epoch, json, len, now_ms());
+      printer_link_event_report(epoch, json, len, now_ms());
       printer_frame_clear(&n->frame);
     } else if (result == PRINTER_FRAME_REJECTED && !event->retain) {
-      printer_link_event_report_rejected(n->epoch);
+      printer_link_event_report_rejected(epoch);
     }
   }
 }
@@ -164,9 +181,9 @@ static void abort_link(void *ctx) {
   memset(n->config.access_code, 0, sizeof(n->config.access_code));
 }
 static esp_err_t connect_link(const printer_connection_config_t *config,
-                              void *ctx) {
+                              uint32_t epoch, void *ctx) {
   native_t *n = ctx;
-  n->epoch = printer_link_generation();
+  n->epoch = epoch;
   atomic_store(&n->subscription, -1);
   atomic_store(&n->last_ack, -1);
   atomic_store(&n->subscription_notified, false);
@@ -240,9 +257,24 @@ static esp_err_t subscribe_link(const char *topic, void *ctx) {
     maybe_subscribed(n);
   return id < 0 ? ESP_FAIL : ESP_OK;
 }
+static esp_err_t request_status_link(void *ctx) {
+  native_t *n = ctx;
+  if (!n->client || cancelled(n) || !atomic_load(&n->subscription_notified))
+    return ESP_ERR_INVALID_STATE;
+  char topic[64];
+  snprintf(topic, sizeof(topic), "device/%s/request", n->config.serial);
+  static const char request[] = "{\"pushing\":{\"sequence_id\":\"0\","
+      "\"command\":\"pushall\",\"version\":1,\"push_target\":1}}";
+  const int result = esp_mqtt_client_enqueue(n->client, topic, request,
+                                            sizeof(request) - 1, 0, 0, true);
+  if (result == -2)
+    return ESP_ERR_NO_MEM;
+  return result < 0 ? ESP_FAIL : ESP_OK;
+}
 const printer_link_ops_t *printer_transport_ops(void) {
   static const printer_link_ops_t ops = {
       .connect = connect_link, .subscribe = subscribe_link,
+      .request_status = request_status_link,
       .abort = abort_link, .ctx = &s};
   return &ops;
 }

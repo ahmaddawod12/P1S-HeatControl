@@ -8,10 +8,9 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
-#define SETTINGS_NAMESPACE "heat_cfg"
+#define SETTINGS_NAMESPACE "p1s_heat_v1"
 #define SETTINGS_KEY "settings"
-#define HEAT_MODE_KEY "heat_enabled"
-/* A separate key keeps the target and calibration record readable after rollback. */
+#define HEAT_MODE_KEY "heat_mode"
 #define HYSTERESIS_KEY "hysteresis"
 
 _Static_assert(sizeof(settings_data_t) == 12,
@@ -116,20 +115,6 @@ esp_err_t settings_load(settings_data_t *data,
     }
 
     err = nvs_get_blob(handle, SETTINGS_KEY, data, &size);
-    if (err == ESP_OK && data->schema_version == 1U &&
-        heat_target_is_valid(data->target_c) &&
-        calibration_is_valid(data->calibration_offset_c)) {
-        /* Preserve the selected target, but do not calibrate the new digital
-         * sensor with an offset measured for the old analog divider. */
-        data->schema_version = SETTINGS_SCHEMA_VERSION;
-        data->calibration_offset_c = SETTINGS_DEFAULT_CALIBRATION_C;
-        err = store(handle, data);
-        if (err == ESP_OK) {
-            *out_result = SETTINGS_LOAD_LOADED;
-        }
-        nvs_close(handle);
-        return err;
-    }
     if (err != ESP_OK || !data_is_valid(data)) {
         err = recover_defaults(handle, data,
                                SETTINGS_LOAD_RECOVERED_CORRUPT, out_result);

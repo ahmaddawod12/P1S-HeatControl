@@ -1203,19 +1203,28 @@ static bool valid_monitor_phase(printer_monitor_phase_t phase)
 }
 
 /* Caller holds admission. Apply holds before starting any flash write. */
-static void apply_monitor_permit(uint64_t permit_until_ms)
+static esp_err_t apply_monitor_permit(uint64_t permit_until_ms, bool renew_only,
+                                     app_runtime_monitor_permit_check_t is_current,
+                                     const void *ctx)
 {
-    s_monitor_permit_until = permit_until_ms;
+    if (permit_until_ms > s_monitor_permit_until && is_current && !is_current(ctx))
+        return ESP_ERR_NOT_ALLOWED;
     const uint64_t timestamp_ms = now_ms();
+    if (renew_only && permit_until_ms > s_monitor_permit_until &&
+        timestamp_ms >= s_monitor_permit_until) return ESP_ERR_TIMEOUT;
+    s_monitor_permit_until = permit_until_ms;
     if (permit_until_ms <= timestamp_ms) {
         heat_controller_set_inhibit(&s_controller, true);
         (void) apply_relay(false);
     }
+    return ESP_OK;
 }
 
 /* Caller holds admission, has validated the permit, and has no write in flight. */
 static esp_err_t set_monitor_permit(printer_monitor_phase_t phase,
-                                   uint64_t permit_until_ms)
+                                   uint64_t permit_until_ms, bool renew_only,
+                                   app_runtime_monitor_permit_check_t is_current,
+                                   const void *ctx)
 {
     const heat_mode_t mode = phase == PRINTER_MONITOR_WAITING
         ? HEAT_MODE_MONITOR_WAITING : HEAT_MODE_MONITOR_WATCHING;
@@ -1225,18 +1234,20 @@ static esp_err_t set_monitor_permit(printer_monitor_phase_t phase,
      * waits for the updated phase to be durable. */
     const uint64_t interim_permit = !starting && !heat_mode_saved(mode) &&
         s_monitor_permit_until < permit_until_ms ? s_monitor_permit_until : permit_until_ms;
-    apply_monitor_permit(interim_permit);
-    const esp_err_t err = save_active_heat_mode(mode);
+    esp_err_t err = apply_monitor_permit(interim_permit, renew_only, is_current, ctx);
+    if (err != ESP_OK) return err;
+    err = save_active_heat_mode(mode);
     if (err != ESP_OK) return err;
     if (!s_running || atomic_load(&s_maintenance) ||
         atomic_load(&s_monitor_phase) == PRINTER_MONITOR_OFF) return ESP_ERR_INVALID_STATE;
     atomic_store(&s_monitor_phase, phase);
-    apply_monitor_permit(permit_until_ms);
-    return ESP_OK;
+    return apply_monitor_permit(permit_until_ms, renew_only, is_current, ctx);
 }
 
-esp_err_t app_runtime_monitor_begin_until(printer_monitor_phase_t phase,
-                                         uint64_t permit_until_ms, uint64_t deadline_ms)
+esp_err_t app_runtime_monitor_begin_if_current(printer_monitor_phase_t phase,
+                                              uint64_t permit_until_ms, uint64_t deadline_ms,
+                                              app_runtime_monitor_permit_check_t is_current,
+                                              const void *ctx)
 {
     const uint64_t lock_deadline = now_ms() + 100U;
     if (!deadline_ms || deadline_ms > lock_deadline) deadline_ms = lock_deadline;
@@ -1250,14 +1261,22 @@ esp_err_t app_runtime_monitor_begin_until(printer_monitor_phase_t phase,
             err = ESP_ERR_INVALID_ARG;
         } else if (atomic_load(&s_maintenance) ||
                    atomic_load(&s_monitor_phase) != PRINTER_MONITOR_OFF || !heat.enabled ||
-                   heat.state == HEAT_STATE_FAULT) {
+                   heat.state == HEAT_STATE_FAULT || (is_current && !is_current(ctx))) {
             err = ESP_ERR_NOT_ALLOWED;
+        } else if (now_ms() >= deadline_ms) {
+            err = ESP_ERR_TIMEOUT;
         } else {
-            err = set_monitor_permit(phase, permit_until_ms);
+            err = set_monitor_permit(phase, permit_until_ms, false, NULL, NULL);
         }
     }
     xSemaphoreGive(s_admission_lock);
     return err;
+}
+
+esp_err_t app_runtime_monitor_begin_until(printer_monitor_phase_t phase,
+                                         uint64_t permit_until_ms, uint64_t deadline_ms)
+{
+    return app_runtime_monitor_begin_if_current(phase, permit_until_ms, deadline_ms, NULL, NULL);
 }
 
 esp_err_t app_runtime_monitor_begin(printer_monitor_phase_t phase, uint64_t permit_until_ms)
@@ -1265,8 +1284,10 @@ esp_err_t app_runtime_monitor_begin(printer_monitor_phase_t phase, uint64_t perm
     return app_runtime_monitor_begin_until(phase, permit_until_ms, 0);
 }
 
-esp_err_t app_runtime_monitor_permit(printer_monitor_phase_t phase,
-                                     uint64_t permit_until_ms)
+static esp_err_t update_monitor_permit(printer_monitor_phase_t phase,
+                                       uint64_t permit_until_ms, bool renew_only,
+                                       app_runtime_monitor_permit_check_t is_current,
+                                       const void *ctx)
 {
     const uint64_t deadline_ms = now_ms() + 100U;
     const esp_err_t locked = lock_admission_until(deadline_ms, pdMS_TO_TICKS(100));
@@ -1280,11 +1301,37 @@ esp_err_t app_runtime_monitor_permit(printer_monitor_phase_t phase,
                    permit_until_ms > now_ms() + APP_RUNTIME_MONITOR_PERMIT_MAX_MS) {
             err = ESP_ERR_INVALID_ARG;
         } else {
-            err = set_monitor_permit(phase, permit_until_ms);
+            err = set_monitor_permit(phase, permit_until_ms, renew_only, is_current, ctx);
         }
     }
     xSemaphoreGive(s_admission_lock);
     return err;
+}
+
+esp_err_t app_runtime_monitor_permit(printer_monitor_phase_t phase, uint64_t permit_until_ms)
+{
+    return app_runtime_monitor_permit_if_current(phase, permit_until_ms, NULL, NULL);
+}
+
+esp_err_t app_runtime_monitor_permit_if_current(printer_monitor_phase_t phase,
+                                               uint64_t permit_until_ms,
+                                               app_runtime_monitor_permit_check_t is_current,
+                                               const void *ctx)
+{
+    return update_monitor_permit(phase, permit_until_ms, false, is_current, ctx);
+}
+
+esp_err_t app_runtime_monitor_renew(printer_monitor_phase_t phase, uint64_t permit_until_ms)
+{
+    return app_runtime_monitor_renew_if_current(phase, permit_until_ms, NULL, NULL);
+}
+
+esp_err_t app_runtime_monitor_renew_if_current(printer_monitor_phase_t phase,
+                                              uint64_t permit_until_ms,
+                                              app_runtime_monitor_permit_check_t is_current,
+                                              const void *ctx)
+{
+    return update_monitor_permit(phase, permit_until_ms, true, is_current, ctx);
 }
 
 esp_err_t app_runtime_monitor_suspend_recovery(void)

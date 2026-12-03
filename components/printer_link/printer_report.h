@@ -20,7 +20,7 @@ typedef struct {
   uint32_t epoch;
 } printer_frame_t;
 /* ESP_OK: a print report whose command is push_status (or absent);
- * has_state tells whether gcode_state was present. ESP_ERR_NOT_FOUND: valid
+ * The presence flags identify the fields captured. ESP_ERR_NOT_FOUND: valid
  * JSON without such a report. Other errors: malformed. */
 esp_err_t printer_report_parse(const char *json, size_t len,
                                printer_report_t *out);

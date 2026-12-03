@@ -1,5 +1,7 @@
 # P1S Chamber Heat Controller
 
+**Version 1 baseline · 1.0.0**
+
 ESP-IDF firmware for an ESP32 Dev Kit (ESP32-WROOM-32) that reads a three-wire
 DS18B20 digital temperature probe over 1-Wire and controls a 220 VAC / 350 W
 heater and a 5 V fan together with one relay. Live telemetry and operator
@@ -11,11 +13,12 @@ The DS18B20 DATA input uses bidirectional GPIO27. GPIO16 controls the shared
 heater and fan relay.
 
 **Monitor P1S** uses verified local MQTT to read the printer state and turns
-manual heating off when the watched print ends. Live monitoring trials are
-still pending.
+manual heating off when the watched print ends. The commissioning checklist
+records the live bench tests with the relay contacts unloaded.
 
-The controller pairs with a dashboard owner through Firebase. Its local HTTP
-service is limited to Wi-Fi setup and pairing on its recovery hotspot.
+The controller pairs with a dashboard owner through Firebase. Its recovery
+hotspot provides Wi-Fi setup and displays the pairing PIN. Printer configuration
+is available in the signed-in owner dashboard after pairing.
 [Firebase dashboard setup and verification](cloud/README.md)
 
 > **Mains warning.** The heater uses 220 VAC. Commission the board
@@ -30,8 +33,7 @@ service is limited to Wi-Fi setup and pairing on its recovery hotspot.
 | Heater and fan relay | GPIO16 | Switches both loads together |
 | DS18B20 DATA | GPIO27 | Digital 1-Wire; pull up to 3.3 V through 4.7 kΩ |
 
-When replacing the NTC, disconnect its divider and filter capacitor. Connect
-DS18B20 DATA to GPIO27, VCC to 3.3 V and GND to ESP32 GND. GPIO34 is input-only
+Connect DS18B20 DATA to GPIO27, VCC to 3.3 V and GND to ESP32 GND. GPIO34 is input-only
 and cannot drive 1-Wire. Connect the shared relay input to GPIO16. Use the
 GPIO labels on the board, not the header
 positions. GPIO6–11 are used by flash.
@@ -65,8 +67,7 @@ Follow the adapter's printed DATA/VCC/BLK labels; jumper-cable colors and header
 positions can differ. The listing describes a pull-up adapter but does not
 specify its resistor value: verify the fitted resistor before wiring. If it
 has no pull-up, add 4.7 kΩ between DATA and 3.3 V. Power the adapter from 3.3 V
-so its DATA pull-up also uses 3.3 V. Do not reuse the NTC's 10 kΩ divider or
-100 nF filter capacitor on the DATA line.
+so its DATA pull-up also uses 3.3 V.
 
 The 85 °C cable limit is lower than the chip's rated maximum. The controller's
 80 °C maximum target and 82 °C shutdown remain; route the cable away from the
@@ -76,11 +77,9 @@ Readings pass through a five-value median filter plus a persisted calibration
 offset limited to ±10 °C, defaulting to 0 °C. Use **Sensor calibration → Save
 offset** on the dashboard to adjust it without restarting. Positive offsets
 raise the measured temperature; negative offsets lower it. The correction
-applies to both displayed readings and heater control, and survives restarts
-and firmware updates. On the first upgrade from NTC firmware, settings
-schema 1 migrates to schema 2: the target is preserved and the old NTC offset
-resets to 0 °C. A new DS18B20 calibration then persists normally. Wi-Fi settings
-are stored separately and are unaffected.
+applies to both displayed readings and heater control. Version 1 starts with a
+60 °C target and a 0 °C calibration offset. Settings saved in Version 1 persist
+across restarts.
 
 The independent controller continues running while the sensor task waits for
 conversion. Missing presence, stuck-low DATA, CRC/transport errors and invalid
@@ -98,8 +97,7 @@ Reconnect the probe, wait for three clean samples, then acknowledge a latched
 fault; heating remains disabled until explicitly enabled. An enabled heater
 that is already off requires three clean samples and the five-second restart
 interval before regulation can turn it on again.
-See the [DS18B20 datasheet](https://www.analog.com/media/en/technical-documentation/data-sheets/DS18B20.pdf)
-and [migration design](docs/superpowers/specs/2026-11-01-ds18b20-sensor-design.md).
+See the [DS18B20 datasheet](https://www.analog.com/media/en/technical-documentation/data-sheets/DS18B20.pdf).
 
 ### Relay polarity
 
@@ -145,8 +143,16 @@ Regulation keeps running through a Wi-Fi outage.
 
 ### Optional Monitor P1S
 
-For a previously configured printer, use **Monitor P1S** on the hosted
-dashboard. The firmware preserves its saved IPv4, serial and LAN access code.
+Sign in to the owner dashboard, select the paired controller, and choose
+**Configure printer**. Enter the P1S IPv4 address, serial number, and LAN access
+code. Leave the code blank to keep the saved code for the same serial number.
+The browser encrypts the code for the selected controller before sending it.
+After the controller saves the settings, the dashboard shows **Applied**. The
+dashboard asks you to reopen the form if another tab saved changes after you
+opened it. **Connection** shows whether the ESP32 is connecting, waiting for a
+printer report, or seeing a login, certificate, subscription, or timeout failure.
+
+Once the printer is configured, use **Monitor P1S** on the hosted dashboard.
 The ESP32 connects to the printer's local MQTT over TLS and verifies the
 printer certificate against the Bambu CA and the
 serial. The printer stays in its normal cloud mode: no LAN-only mode, Developer
@@ -172,7 +178,10 @@ printer state is known, and turns the heater off by itself when the print ends:
 | The watched print ends in FINISH or FAILED, or drops to IDLE | Off | Ends; heating disabled |
 | RUNNING or PREPARE → PAUSE | Held off | Continues |
 | PAUSE → RUNNING | Back on | Continues |
-| Connection lost, or no report for 5 minutes while printing | Held off | Continues; heating can return when the printer reports an active state |
+| State becomes unknown or the connection drops | Previously allowed heating can continue during the recovery window | Resumes heating for a watched print only after the same job is confirmed |
+| No printer report for 5 minutes while printing | Held off | Waits for a fresh report that confirms the same job |
+| The printer reports a different job | Off | Ends and disables heating |
+| The printer returns with an unverified job | Held off | Waits for the original job to be confirmed |
 | No print starts within 60 minutes of pressing | Off | Ends; heating disabled |
 
 **Stop monitoring (keeps heating)** returns the controller to manual heating.
@@ -186,10 +195,27 @@ state only, and a print may have finished while the controller was offline.
 Use **Enable heat** and **Start Monitor P1S** to start a new session. While
 monitoring, the relay needs a renewed 5-second permit.
 
-The ESP32 subscribes to the printer's regular status updates and keeps only
-`gcode_state`. After reconnecting, the dashboard shows **Unknown** until an
-update includes the print state. While monitoring, the relay stays off during
-that wait. Report bursts and unreadable reports leave the connection open.
+The ESP32 reads `gcode_state`, `subtask_id`, and the estimated minutes remaining
+from the printer's MQTT reports. Partial updates retain the last known state
+while reports keep arriving on the same connection. After state loss, Monitor
+P1S requires a fresh matching, positive numeric `subtask_id` from a running
+or paused print. A missing or zero ID remains unverified. If the original
+print never supplied a usable ID before state loss, use **Disable heat**, then
+**Enable heat** and **Start Monitor P1S** to watch the current print in a fresh
+session. The ESP32 reconnects when the state becomes **Unknown**, the link
+drops, or reports stop for five minutes
+while the printer is preparing or running. If the state is still unknown
+after the printer acknowledges the subscription, the ESP32 requests a full
+status report with `pushall`. It can also request one full report per connection
+to fill in a missing job ID.
+The waits between refresh attempts increase from 30 to 45 to 60 seconds, in
+15-second steps up to five minutes. A recognized state resets the retry delay.
+
+Previously allowed heating can continue during recovery for up to five minutes.
+The normal preheat and report deadlines still apply, and the last estimated
+finish time for a running print can cut the recovery window short. The dashboard
+shows the remaining recovery or no-print wait time, and the reason when monitoring
+holds heat or ends.
 
 ## Wi-Fi setup and dashboard access
 
@@ -222,8 +248,8 @@ A confirmed controller keeps regulating locally during network interruptions.
 
 Build a configured Firebase image and flash it directly through the USB-to-UART
 adapter. A build with Firebase disabled keeps the relay off and starts no
-network services. Website-triggered firmware updates and printer configuration
-are pending. [Direct USB setup](docs/ota-release-guide.md#one-time-usb-setup)
+network services. The hosted dashboard can install signed updates while the
+controller is idle. [Direct USB setup and OTA](docs/ota-release-guide.md)
 
 ### Firebase and Wi-Fi configuration
 
@@ -233,7 +259,7 @@ For the hosted dashboard, use the public firmware and
 For a separate Firebase project, configure it in an ignored `sdkconfig.bootstrap` before building a device
 image. Use the same Firebase project for the firmware and the website, and a
 distinct setup hotspot passphrase for each board.
-[Firebase firmware build settings](docs/superpowers/plans/2026-11-23-firebase-firmware.md#pilot-build-configuration)
+[Firebase firmware build settings](docs/ota-release-guide.md#private-firebase-build)
 
 The personal bootstrap can seed a Wi-Fi network from the ignored
 `sdkconfig.secret` beside `sdkconfig.defaults`:
@@ -257,8 +283,9 @@ URLs, API key, and setup hotspot password.
 idf.py -B build-bootstrap -D SDKCONFIG=sdkconfig.bootstrap -D P1S_BOOTSTRAP_CREDENTIALS=ON build
 ```
 
-Use the [direct flashing command](docs/ota-release-guide.md#one-time-usb-setup)
-for the adapter's COM port. To build and run the on-target unit tests instead:
+Use the [direct flashing command](docs/ota-release-guide.md#flash-over-usb)
+with `build-bootstrap` and the adapter's COM port. To build and run the on-target
+unit tests, use the following commands.
 
 ```powershell
 idf.py -C test_apps/unit set-target esp32
@@ -313,7 +340,7 @@ Flash the configured Firebase firmware again after testing.
 
 ### Host tests without a board
 
-The DS18B20 adapter with hardware stubs, settings migration, filtering, and
+The DS18B20 adapter with hardware stubs, settings persistence, filtering, and
 the state machine also build and run on the PC. This is a fast pre-check, **not** a
 substitute for the on-target Unity run.
 

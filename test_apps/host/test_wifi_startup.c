@@ -88,6 +88,7 @@ esp_netif_t *esp_netif_create_default_wifi_ap(void)
 esp_err_t esp_wifi_init(const wifi_init_config_t *config)
 {
     assert(config && s_sta_created && s_ap_created);
+    assert(!config->ampdu_tx_enable && !config->ampdu_rx_enable);
     if (s_radio_initialized) { ++s_duplicate_resources; return ESP_ERR_INVALID_STATE; }
     if (failing(FAIL_RADIO_INIT)) return ESP_FAIL;
     s_radio_initialized = true;

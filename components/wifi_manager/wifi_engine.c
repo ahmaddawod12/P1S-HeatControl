@@ -1,6 +1,8 @@
 #include "wifi_engine.h"
 #include <string.h>
 
+#define WIFI_RECONNECT_GRACE_MS 10000U
+
 static void set_credentials(wifi_engine_t *e,const wifi_credentials_t *c)
 {
     memcpy(e->status.ssid,c->ssid,sizeof(c->ssid));
@@ -39,6 +41,11 @@ static esp_err_t set_ap(wifi_engine_t *e,bool enabled,uint64_t now,const wifi_en
 }
 void wifi_engine_disconnected(wifi_engine_t *e,wifi_result_t result,uint64_t now)
 {
+    if (e->status.connected && !e->status.ap_active &&
+        e->status.result == WIFI_RESULT_CONNECTED && !e->recovery_ap_at) {
+        e->recovery_ap_at = now + WIFI_RECONNECT_GRACE_MS;
+    }
+    e->recovery_stable_at = 0;
     e->status.connected=false; e->status.rssi=0;
     strcpy(e->status.ip_addr,"0.0.0.0");
     if (e->status.configured) {
@@ -69,6 +76,8 @@ esp_err_t wifi_engine_apply(wifi_engine_t *e,const wifi_credentials_t *c,uint64_
     err=o->save(c,o->ctx);
     if (err!=ESP_OK) { e->status.result=WIFI_RESULT_SAVE_FAILED; return err; }
     set_credentials(e,c);
+    e->recovery_ap_at = 0;
+    e->recovery_stable_at = 0;
     e->status.connected=false; e->status.rssi=0;
     strcpy(e->status.ip_addr,"0.0.0.0");
     e->status.result=WIFI_RESULT_CONNECTING; e->retry_attempt=0;
@@ -82,7 +91,18 @@ wifi_setup_mode_t wifi_setup_mode(bool connected, bool paired)
 
 void wifi_engine_tick(wifi_engine_t *e,uint64_t now,bool paired,const wifi_engine_ops_t *o)
 {
-    const bool need_ap = wifi_setup_mode(e->status.connected, paired) != WIFI_SETUP_NONE;
+    if (!paired || (e->recovery_stable_at && now >= e->recovery_stable_at)) {
+        e->recovery_ap_at = 0;
+        e->recovery_stable_at = 0;
+    } else if (e->recovery_ap_at && e->status.connected && !e->recovery_stable_at) {
+        e->recovery_stable_at = now + WIFI_RECONNECT_GRACE_MS;
+    }
+    bool need_ap = wifi_setup_mode(e->status.connected, paired) != WIFI_SETUP_NONE;
+    if (e->recovery_ap_at) {
+        /* Give the saved network time to recover. Once the hotspot opens,
+         * keep it available until the station has held a connection. */
+        need_ap = e->status.ap_active || (need_ap && now >= e->recovery_ap_at);
+    }
     if (now >= e->ap_retry_at) (void)set_ap(e,need_ap,now,o);
     if (e->status.configured && !e->status.connected && now>=e->retry_at) (void)connect(e,now,o);
 }

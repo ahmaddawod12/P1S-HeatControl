@@ -22,7 +22,7 @@ TEST_CASE("empty NVS loads versioned defaults", "[settings]")
     TEST_ESP_OK(settings_load(&data, &result));
 
     TEST_ASSERT_EQUAL(SETTINGS_LOAD_DEFAULT_CREATED, result);
-    TEST_ASSERT_EQUAL_UINT32(2, data.schema_version);
+    TEST_ASSERT_EQUAL_UINT32(1, data.schema_version);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 60.0f, data.target_c);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, data.calibration_offset_c);
 }
@@ -51,7 +51,7 @@ TEST_CASE("malformed settings blob is replaced with defaults", "[settings]")
     reset_nvs();
 
     nvs_handle_t handle;
-    TEST_ESP_OK(nvs_open("heat_cfg", NVS_READWRITE, &handle));
+    TEST_ESP_OK(nvs_open("p1s_heat_v1", NVS_READWRITE, &handle));
     const uint8_t malformed[] = {0xde, 0xad, 0xbe, 0xef};
     TEST_ESP_OK(nvs_set_blob(handle, "settings", malformed, sizeof(malformed)));
     TEST_ESP_OK(nvs_commit(handle));
@@ -62,7 +62,7 @@ TEST_CASE("malformed settings blob is replaced with defaults", "[settings]")
     TEST_ESP_OK(settings_load(&data, &result));
 
     TEST_ASSERT_EQUAL(SETTINGS_LOAD_RECOVERED_CORRUPT, result);
-    TEST_ASSERT_EQUAL_UINT32(2, data.schema_version);
+    TEST_ASSERT_EQUAL_UINT32(1, data.schema_version);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 60.0f, data.target_c);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, data.calibration_offset_c);
 
@@ -98,7 +98,7 @@ TEST_CASE("unknown settings schema is recovered", "[settings]")
         .calibration_offset_c = 0.0f,
     };
     nvs_handle_t handle;
-    TEST_ESP_OK(nvs_open("heat_cfg", NVS_READWRITE, &handle));
+    TEST_ESP_OK(nvs_open("p1s_heat_v1", NVS_READWRITE, &handle));
     TEST_ESP_OK(nvs_set_blob(handle, "settings", &future, sizeof(future)));
     TEST_ESP_OK(nvs_commit(handle));
     nvs_close(handle);
@@ -107,29 +107,29 @@ TEST_CASE("unknown settings schema is recovered", "[settings]")
     settings_load_result_t result;
     TEST_ESP_OK(settings_load(&data, &result));
     TEST_ASSERT_EQUAL(SETTINGS_LOAD_RECOVERED_CORRUPT, result);
-    TEST_ASSERT_EQUAL_UINT32(2, data.schema_version);
+    TEST_ASSERT_EQUAL_UINT32(1, data.schema_version);
 }
 
-TEST_CASE("NTC calibration is reset once while target survives DS18B20 migration", "[settings]")
+TEST_CASE("baseline settings initialize their own namespace", "[settings]")
 {
     reset_nvs();
-    const settings_data_t legacy = {
+    const settings_data_t other = {
         .schema_version = 1,
         .target_c = 55.5f,
         .calibration_offset_c = -7.0f,
     };
     nvs_handle_t handle;
     TEST_ESP_OK(nvs_open("heat_cfg", NVS_READWRITE, &handle));
-    TEST_ESP_OK(nvs_set_blob(handle, "settings", &legacy, sizeof(legacy)));
+    TEST_ESP_OK(nvs_set_blob(handle, "settings", &other, sizeof(other)));
     TEST_ESP_OK(nvs_commit(handle));
     nvs_close(handle);
 
     settings_data_t data;
     settings_load_result_t result;
     TEST_ESP_OK(settings_load(&data, &result));
-    TEST_ASSERT_EQUAL(SETTINGS_LOAD_LOADED, result);
-    TEST_ASSERT_EQUAL_UINT32(2, data.schema_version);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 55.5f, data.target_c);
+    TEST_ASSERT_EQUAL(SETTINGS_LOAD_DEFAULT_CREATED, result);
+    TEST_ASSERT_EQUAL_UINT32(1, data.schema_version);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 60.0f, data.target_c);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, data.calibration_offset_c);
     TEST_ESP_OK(settings_set_calibration(-0.5f));
     TEST_ESP_OK(settings_load(&data, &result));

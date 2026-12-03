@@ -23,7 +23,7 @@ esp_err_t nvs_flash_init_partition(const char *label) {
 esp_err_t nvs_open_from_partition(const char *p, const char *ns,
                                   nvs_open_mode_t m, nvs_handle_t *h) {
   assert(strcmp(p, "device_cfg") == 0);
-  assert(strcmp(ns, "p1s_device") == 0);
+  assert(strcmp(ns, "p1s_device_v1") == 0);
   *h = m + 1;
   return ESP_OK;
 }
@@ -95,30 +95,18 @@ static void test_firebase_session_survives_rotation_failure(void)
     device_firebase_session_t loaded = {0};
     assert(device_config_init() == ESP_OK);
     assert(device_config_load_firebase(&loaded) == ESP_ERR_NOT_FOUND);
-    const size_t legacy_bytes = offsetof(device_firebase_session_t, pairing_pending);
-    strcpy(records[0].key, "firebase_v1");
-    records[0].size = 4 + legacy_bytes;
-    records[0].bytes[0] = 1;
-    memcpy(records[0].bytes + 4, &saved, legacy_bytes);
-    assert(device_config_load_firebase(&loaded) == ESP_OK);
-    assert(!loaded.pairing_pending && !loaded.recovery_key[0] && !loaded.recovery_pending);
-    assert(strcmp(loaded.refresh_token, saved.refresh_token) == 0);
-
-    records[1] = records[0];
-    strcpy(records[1].key, "firebase_v2");
-    records[1].bytes[0] = 2;
-    records[1].bytes[records[1].size++] = 1;
-    assert(device_config_load_firebase(&loaded) == ESP_OK);
-    assert(loaded.pairing_pending && !loaded.recovery_key[0] && !loaded.recovery_pending);
-
-    saved.pairing_pending = true;
-    saved.recovery_pending = true;
     assert(device_config_save_firebase(&saved) == ESP_ERR_INVALID_ARG);
     memset(saved.recovery_key, 'a', sizeof(saved.recovery_key) - 1U);
+    saved.pairing_provisional = true;
+    assert(device_config_save_firebase(&saved) == ESP_ERR_INVALID_ARG);
+    saved.pairing_pending = true;
     assert(device_config_save_firebase(&saved) == ESP_OK);
+    --records[0].size;
+    assert(device_config_load_firebase(&loaded) == ESP_ERR_INVALID_RESPONSE);
+    ++records[0].size;
     assert(device_config_init() == ESP_OK);
     assert(device_config_load_firebase(&loaded) == ESP_OK);
-    assert(loaded.pairing_pending && loaded.recovery_pending);
+    assert(loaded.pairing_pending && loaded.pairing_provisional);
     assert(strcmp(loaded.recovery_key, saved.recovery_key) == 0);
     assert(strcmp(loaded.database_url, saved.database_url) == 0 && strcmp(loaded.uid, saved.uid) == 0);
     strcpy(saved.refresh_token, "rotated-test-token");
@@ -126,16 +114,16 @@ static void test_firebase_session_survives_rotation_failure(void)
     assert(device_config_save_firebase(&saved) == ESP_FAIL);
     assert(device_config_load_firebase(&loaded) == ESP_OK);
     assert(loaded.pairing_pending && strcmp(loaded.refresh_token, "first-test-token") == 0);
-    assert(loaded.recovery_pending && strcmp(loaded.recovery_key, saved.recovery_key) == 0);
+    assert(loaded.pairing_provisional && strcmp(loaded.recovery_key, saved.recovery_key) == 0);
     commit_result = ESP_OK;
     assert(device_config_save_firebase(&saved) == ESP_OK);
     assert(device_config_load_firebase(&loaded) == ESP_OK);
     assert(loaded.pairing_pending && strcmp(loaded.refresh_token, saved.refresh_token) == 0);
     saved.pairing_pending = false;
-    saved.recovery_pending = false;
+    saved.pairing_provisional = false;
     assert(device_config_save_firebase(&saved) == ESP_OK);
     assert(device_config_load_firebase(&loaded) == ESP_OK);
-    assert(!loaded.pairing_pending && !loaded.recovery_pending);
+    assert(!loaded.pairing_pending && !loaded.pairing_provisional);
     assert(strcmp(loaded.refresh_token, saved.refresh_token) == 0);
     assert(strcmp(loaded.recovery_key, saved.recovery_key) == 0);
 }
@@ -152,22 +140,16 @@ static void test_saved_wifi_wins_over_bootstrap(void)
     assert(strcmp(loaded.ssid, "first-network") == 0);
     assert(strcmp(loaded.password, "first-password") == 0);
 }
-static void test_legacy_wifi_and_named_configuration(void)
+static void test_named_wifi_configuration(void)
 {
-    /* Literal legacy bytes, as written before controller names existed. */
     memset(records, 0, sizeof(records));
-    strcpy(records[0].key, "wifi_v1");
-    records[0].size = 101;
-    records[0].bytes[0] = 1;
-    memcpy(records[0].bytes + 4, "home", 5);
-    memcpy(records[0].bytes + 37, "12345678", 9);
+    assert(device_config_init() == ESP_OK);
+    const device_wifi_credentials_t initial = {
+        .ssid = "home", .password = "12345678", .controller_name = "left",
+    };
+    assert(device_config_save_wifi(&initial) == ESP_OK);
     assert(device_config_init() == ESP_OK);
     device_wifi_credentials_t loaded;
-    assert(device_config_load_wifi(&loaded) == ESP_OK);
-    assert(!strcmp(loaded.ssid, "home") && loaded.controller_name[0] == 0);
-    strcpy(loaded.controller_name, "left");
-    assert(device_config_save_wifi(&loaded) == ESP_OK);
-    assert(device_config_init() == ESP_OK);
     assert(device_config_load_wifi(&loaded) == ESP_OK);
     assert(!strcmp(loaded.controller_name, "left") && !strcmp(loaded.password, "12345678"));
     commit_result = ESP_FAIL;
@@ -184,7 +166,7 @@ static void test_legacy_wifi_and_named_configuration(void)
     loaded.controller_name[0] = 0;
     assert(device_config_save_wifi(&loaded) == ESP_OK);
     assert(device_config_load_wifi(&loaded) == ESP_OK && !loaded.controller_name[0]);
-    for (unsigned i=0; i<6; ++i) if (!strcmp(records[i].key,"wifi_v2")) {
+    for (unsigned i=0; i<6; ++i) if (!strcmp(records[i].key,"wifi_v1")) {
         records[i].bytes[0]=3;
         const record_t before=records[i];
         assert(device_config_load_wifi(&loaded)==ESP_ERR_INVALID_RESPONSE);
@@ -251,18 +233,19 @@ static void test_wifi_replace_preserves_exact_bytes_and_failed_commit(void)
 }
 static void test_bootstrap_confirmation_requires_a_committed_record(void)
 {
-    assert(device_config_bootstrap_confirmed(NULL) == ESP_ERR_NOT_FOUND);
+    const uint8_t image[DEVICE_BOOTSTRAP_HASH_BYTES] = {1};
+    assert(device_config_bootstrap_confirmed(image) == ESP_ERR_NOT_FOUND);
     commit_result = ESP_FAIL;
-    assert(device_config_confirm_bootstrap(NULL) == ESP_FAIL);
-    assert(device_config_bootstrap_confirmed(NULL) == ESP_ERR_NOT_FOUND);
+    assert(device_config_confirm_bootstrap(image) == ESP_FAIL);
+    assert(device_config_bootstrap_confirmed(image) == ESP_ERR_NOT_FOUND);
     commit_result = ESP_OK;
-    assert(device_config_confirm_bootstrap(NULL) == ESP_OK);
+    assert(device_config_confirm_bootstrap(image) == ESP_OK);
     assert(device_config_init() == ESP_OK);
-    assert(device_config_bootstrap_confirmed(NULL) == ESP_OK);
+    assert(device_config_bootstrap_confirmed(image) == ESP_OK);
     for (unsigned i=0; i<4; ++i) if (strcmp(records[i].key,"boot_ok_v1")==0) {
         records[i].bytes[0]=2;
         const record_t before=records[i];
-        assert(device_config_confirm_bootstrap(NULL) != ESP_OK);
+        assert(device_config_confirm_bootstrap(image) != ESP_OK);
         assert(memcmp(&before,&records[i],sizeof(before))==0);
     }
 }
@@ -275,7 +258,7 @@ static void test_pilot_confirmation_is_bound_to_the_image(void)
     const uint8_t first[DEVICE_BOOTSTRAP_HASH_BYTES] = {1};
     const uint8_t second[DEVICE_BOOTSTRAP_HASH_BYTES] = {2};
     assert(device_config_init() == ESP_OK);
-    assert(device_config_confirm_bootstrap(NULL) == ESP_OK);
+    assert(device_config_confirm_bootstrap(NULL) == ESP_ERR_INVALID_ARG);
     assert(device_config_bootstrap_confirmed(first) == ESP_ERR_NOT_FOUND);
     assert(device_config_confirm_bootstrap(first) == ESP_OK);
     assert(device_config_bootstrap_confirmed(first) == ESP_OK);
@@ -288,7 +271,6 @@ static void test_pilot_confirmation_is_bound_to_the_image(void)
     assert(device_config_confirm_bootstrap(second) == ESP_OK);
     assert(device_config_bootstrap_confirmed(second) == ESP_OK);
     assert(device_config_bootstrap_confirmed(first) == ESP_ERR_NOT_FOUND);
-    assert(device_config_bootstrap_confirmed(NULL) == ESP_OK);
 }
 
 static void test_setup_passphrase_is_committed_and_validated(void)
@@ -315,7 +297,7 @@ static void test_setup_passphrase_is_committed_and_validated(void)
 int main(void) {
   test_setup_passphrase_is_committed_and_validated();
   memset(records, 0, sizeof(records));
-  test_legacy_wifi_and_named_configuration();
+  test_named_wifi_configuration();
   test_saved_wifi_wins_over_bootstrap();
   test_empty_release_reuses_saved_wifi();
   test_wifi_replace_preserves_exact_bytes_and_failed_commit();
@@ -332,21 +314,13 @@ int main(void) {
   assert(device_config_load_printer(&loaded) == ESP_OK &&
          !strcmp(loaded.access_code, " exact code "));
   assert(!strcmp(loaded.serial, "ABC123"));
-  /* save_zeroes_time_server_bytes: the former time-server field stays empty. */
   record_t *stored = NULL;
   for (unsigned i = 0; i < 6; i++)
     if (!strcmp(records[i].key, "printer_v1"))
       stored = &records[i];
-  assert(stored && stored->size == 376);
-  for (size_t i = 122; i < 376; i++)
-    assert(stored->bytes[i] == 0);
-  /* old_record_with_time_server_loads: records written by earlier firmware. */
-  memcpy(stored->bytes + 122, "pool.ntp.org", 12);
-  assert(device_config_load_printer(&loaded) == ESP_OK);
+  assert(stored && stored->size == 122);
   assert(!strcmp(loaded.ipv4, "192.168.1.9") && !strcmp(loaded.serial, "ABC123") &&
          !strcmp(loaded.access_code, " exact code ") && loaded.enabled);
-  memcpy(stored->bytes + 122, "a..b", 5);
-  assert(device_config_load_printer(&loaded) == ESP_OK);
   commit_result = ESP_FAIL;
   strcpy(p.serial, "CHANGED");
   assert(device_config_save_printer(&p) == ESP_FAIL);

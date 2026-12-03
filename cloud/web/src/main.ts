@@ -2,13 +2,15 @@ import { FirebaseError } from 'firebase/app';
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth';
 import { onValue, ref } from 'firebase/database';
 import {
-  COMMAND_TTL_MS, MAX_RESTART_DROP_C, MIN_RESTART_DROP_C, PAIRING_CODE_TTL_MS, canRequestFirmwareUpdate,
+  COMMAND_TTL_MS, MAX_RESTART_DROP_C, MIN_RESTART_DROP_C,
+  STATUS_FUTURE_TOLERANCE_MS, STATUS_STALE_MS, canRequestFirmwareUpdate,
   commandLabels, isCommandSession, isDisableRevision,
   isFresh, isRecord, isUid, readCommandAction,
   readLatest, readResult, type CommandAction, type CommandResult, type CommandType, type LatestStatus,
 } from '../../functions/src/contract.js';
 import { connectCloud } from './firebase.js';
 import './style.css';
+import { sealPrinterAccessCode } from './printer-config.js';
 
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const signInButton = element<HTMLButtonElement>('sign-in');
@@ -17,6 +19,13 @@ const signInPassword = element<HTMLInputElement>('sign-in-password');
 const pairDialog = element<HTMLDialogElement>('pair-dialog');
 const pairCode = element<HTMLInputElement>('pair-code');
 const pairSubmit = element<HTMLButtonElement>('pair-submit');
+const configurePrinter = element<HTMLButtonElement>('configure-printer');
+const printerDialog = element<HTMLDialogElement>('printer-dialog');
+const printerIpv4 = element<HTMLInputElement>('printer-ipv4');
+const printerSerial = element<HTMLInputElement>('printer-serial');
+const printerCode = element<HTMLInputElement>('printer-access-code');
+const printerEnabled = element<HTMLInputElement>('printer-enabled');
+const printerSave = element<HTMLButtonElement>('printer-config-save');
 const commandButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-command]'));
 const targetInput = element<HTMLInputElement>('target-input');
 const restartInput = element<HTMLInputElement>('restart-input');
@@ -24,7 +33,15 @@ const restartForm = element<HTMLFormElement>('restart-form');
 const calibrationInput = element<HTMLInputElement>('calibration-input');
 const HIGH_TARGET_C = 60;
 const printerStates = ['Unknown', 'Idle', 'Preparing', 'Printing', 'Paused', 'Finished', 'Failed'];
+const printerLinkStatuses = ['Connecting', 'Printer connection failed', 'LAN login rejected',
+  'Printer certificate rejected', 'Printer status subscription failed', 'Printer connection timed out'];
+const printerSettingsChangedMessage = 'Printer settings changed. Reopen Configure printer and try again.';
 const monitorPhases = ['Off', 'Waiting for print', 'Monitoring'];
+const monitorHolds = ['', 'Heat held · printer paused', 'Heat held · printer link lost',
+  'Heat held · printer state unknown', 'Heat held · waiting to verify this print'];
+const monitorEnds = ['', 'Print finished · monitoring ended', 'Print failed · monitoring ended',
+  'Printer went idle · monitoring ended', 'No print started · monitoring ended', 'Monitoring stopped manually',
+  'Heating turned off · monitoring ended', 'Printer settings changed · monitoring ended', 'Different print detected · monitoring ended'];
 const updatePhases = ['Idle', 'Checking', 'Cooling', 'Downloading', 'Verifying', 'Rebooting', 'Checking new firmware', 'Succeeded', 'Failed'];
 const updateResults = ['', 'Up to date', 'No release found', 'Installed', 'Check failed', 'Update blocked',
   'Download failed', 'Invalid image', 'Storage failed', 'Rolled back', 'Boot check failed', 'Setup required', 'Interrupted'];
@@ -34,6 +51,7 @@ const rejectionDetails: Record<string, string> = {
   controller_error: 'The controller could not complete the action.',
   clock_unavailable: 'The controller could not verify the command time.',
   deadline: 'The command expired at the controller.',
+  printer_settings_changed: printerSettingsChangedMessage,
 };
 
 type SettingField = 'targetC' | 'restartC' | 'calibrationOffsetC';
@@ -60,6 +78,7 @@ type Device = {
   uid: string;
   latest?: LatestStatus;
   disableRevision?: number;
+  printerSaveAppliedAt?: number;
   unreadable?: boolean;
   row: HTMLLIElement;
   button: HTMLButtonElement;
@@ -78,7 +97,8 @@ function text(node: HTMLElement, value: string) {
 function banner(id: string, message: string) {
   const node = element(id);
   text(node, message);
-  node.hidden = message === '';
+  const hide = message === '';
+  if (node.hidden !== hide) node.hidden = hide;
 }
 
 function message(error: unknown, fallback: string) {
@@ -95,6 +115,38 @@ const temperature = (value?: number) => value === undefined ? '—' : `${value.t
 const kibibytes = (bytes?: number) => bytes === undefined ? '—' : `${(bytes / 1024).toFixed(1)} KiB`;
 const fraction = (value: number) => `${Math.max(0, Math.min(100, value * 1.25))}%`;
 
+function remainingTime(ms: number) {
+  const seconds = Math.ceil(Math.max(0, ms) / 1_000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function monitorDetail(latest: LatestStatus, ageMs: number) {
+  if (latest.restorePending !== undefined) return '';
+  if (latest.monitorPhase === 0) return monitorEnds[latest.monitorEnd];
+  const hold = monitorHolds[latest.monitorHold];
+  const details = hold ? [hold] : [];
+  if (!hold && latest.monitorRecoveryMs) {
+    const remaining = latest.monitorRecoveryMs - ageMs;
+    const reason = latest.printerConnected ? 'Printer state unknown' : 'Printer link lost';
+    details.push(remaining > 0 ? `${reason} · ${remainingTime(remaining)} of recovery left` :
+      'Recovery window elapsed · waiting for an update');
+  }
+  if (latest.monitorPhase === 1 && latest.monitorWaitMs) {
+    const remaining = latest.monitorWaitMs - ageMs;
+    details.push(remaining > 0 ? `${remainingTime(remaining)} left to start a print` :
+      'Wait elapsed · waiting for an update');
+  }
+  return details.join(' · ');
+}
+
+function printerConnection(latest?: LatestStatus) {
+  if (!latest) return '—';
+  if (!latest.printerConfigured) return 'Setup required';
+  if (latest.printerConfig?.enabled === false) return 'Disabled';
+  if (latest.printerConnected) return latest.printerStateKnown ? 'Connected' : 'Connected · waiting for a printer report';
+  return latest.restorePending === undefined ? printerLinkStatuses[latest.printerLinkFailure] : 'Disconnected';
+}
+
 function mount(cloud: ReturnType<typeof connectCloud>) {
   let owner: User | null = null;
   let directoryUnsubscribe: (() => void) | undefined;
@@ -104,8 +156,12 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
   let connected = false;
   let timeOffset = 0;
   let pairing = false;
+  let printerSubmitting = false;
+  let printerDraft: LatestStatus['printerConfig'];
   let settingEdits: Partial<Record<CommandType, symbol>> = {};
   let lastResultList = '';
+  let nextRenderAt = Infinity;
+  let lastRenderAt = 0;
   const devices = new Map<string, Device>();
   const now = () => Date.now() + timeOffset;
 
@@ -118,6 +174,7 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
 
   function choose(uid: string) {
     if (selectedUid === uid) return;
+    if (printerDialog.open) printerDialog.close();
     selectedUid = uid;
     resetEdits();
   }
@@ -128,6 +185,7 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     if (!latest) return ['Waiting for controller', 'pending'];
     if (!connected) return ['Disconnected', 'stale'];
     if (!isFresh(latest.updatedAt, time)) return ['Stale', 'stale'];
+    if (latest.restorePending !== undefined) return ['Pilot firmware', 'pending'];
     if (!latest.commandReady || !isCommandSession(latest.sessionId)) return ['Readings only', 'pending'];
     return ['Online', 'online'];
   }
@@ -139,19 +197,23 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
   function canSend(device: Device, type: CommandType) {
     const latest = device.latest;
     if (!latest || !connected || device.unreadable || !isFresh(latest.updatedAt, now())) return false;
-    const pending = device.commands.filter(isBusy);
+    const pending = device.commands.filter(command => isBusy(command) &&
+      !(command.type === 'printer.configure' && command.stage === 'syncing'));
     if (type === 'heat.disable') {
       return !pending.some(command => command.type === type &&
         (command.submittedSessionId === latest.sessionId || command.acceptedSessionId === latest.sessionId));
     }
-    if (!latest.commandReady || !isCommandSession(latest.sessionId)) return false;
+    if (latest.restorePending !== undefined || !latest.commandReady || !isCommandSession(latest.sessionId)) return false;
     if (pending.length || device.disableRevision === undefined) return false;
-    if (type === 'heat.enable') return !latest.heatEnabled && !latest.restorePending && latest.fault === 'none' &&
+    if (type === 'heat.enable') return !latest.heatEnabled && latest.fault === 'none' &&
       latest.temperatureValid && latest.targetC > 0;
-    if (type === 'heat.setRestart') return latest.restartC !== undefined && latest.targetC > 0;
+    if (type === 'heat.setRestart') return latest.targetC > 0;
     if (type === 'heat.ackFault') return latest.fault !== 'none';
     if (type === 'printer.monitorStart') return latest.canMonitor;
     if (type === 'printer.monitorStop') return latest.monitorPhase !== 0;
+    if (type === 'printer.configure') {
+      return latest.printerConfig !== undefined && latest.updatedAt > (device.printerSaveAppliedAt ?? 0);
+    }
     if (type === 'firmware.update') return canRequestFirmwareUpdate(latest);
     return true;
   }
@@ -180,9 +242,18 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     }));
   }
 
-  function render() {
+  function renderClocks(latest: LatestStatus | undefined, time: number, stale: boolean) {
+    const ageMs = latest ? Math.max(0, time - latest.updatedAt) : 0;
+    const age = Math.floor(ageMs / 1_000);
+    const seen = age < 2 ? 'just now' : age < 60 ? `${age}s ago` : `${Math.floor(age / 60)}m ago`;
+    text(element('last-seen'), latest ? `Last seen ${seen}` : 'Waiting for first update');
+    banner('monitor-detail', latest && !stale ? monitorDetail(latest, ageMs) : '');
+  }
+
+  function render(time = now()) {
     if (!owner) return;
-    const time = now();
+    lastRenderAt = time;
+    nextRenderAt = Infinity;
     const shortIdCounts = new Map<string, number>();
     const boardIdCounts = new Map<string, number>();
     for (const { uid, latest } of devices.values()) {
@@ -200,16 +271,25 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     }
 
     for (const device of devices.values()) {
+      if (connected && !device.unreadable && device.latest) {
+        const { updatedAt } = device.latest;
+        const freshAt = updatedAt - STATUS_FUTURE_TOLERANCE_MS;
+        const staleAt = updatedAt + STATUS_STALE_MS;
+        if (time < staleAt) nextRenderAt = Math.min(nextRenderAt, time < freshAt ? freshAt : staleAt);
+      }
       for (const command of device.commands) {
         const { setting, appliedAt } = command;
-        if (setting && appliedAt !== undefined) {
+        if (appliedAt !== undefined) {
           const latest = device.latest;
           // The result and its settings snapshot arrive on separate subscriptions.
-          if (latest && (latest[setting.field] === setting.value || latest.updatedAt > appliedAt)) {
+          const refreshed = latest && (command.type === 'printer.configure'
+            ? latest.printerConfig !== undefined && latest.updatedAt > appliedAt
+            : setting && (latest[setting.field] === setting.value || latest.updatedAt > appliedAt));
+          if (refreshed) {
             command.stage = 'applied';
             delete command.appliedAt;
             command.detail = '';
-            if (selectedUid === device.uid && settingEdits[command.type] === setting.edit) {
+            if (setting && selectedUid === device.uid && settingEdits[command.type] === setting.edit) {
               delete settingEdits[command.type];
             }
           } else if (time >= command.expiresAt) {
@@ -220,6 +300,7 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
           command.stage = 'unconfirmed';
           command.detail = 'No controller result received.';
         }
+        if (isBusy(command)) nextRenderAt = Math.min(nextRenderAt, command.expiresAt);
       }
       text(device.name, device.latest?.name || 'Controller');
       text(device.identifier, identifier(device));
@@ -231,7 +312,12 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     const pairingMessages: string[] = [];
     if (directoryReady) {
       let waiting = 0;
-      for (const expiresAt of pendingPairings.values()) if (time < expiresAt) waiting++;
+      for (const expiresAt of pendingPairings.values()) {
+        if (time < expiresAt) {
+          waiting++;
+          nextRenderAt = Math.min(nextRenderAt, expiresAt);
+        }
+      }
       if (waiting) pairingMessages.push(waiting === 1 ? 'Waiting for the controller to finish pairing.' :
         `Waiting for ${waiting} controllers to finish pairing.`);
       if (waiting < pendingPairings.size) {
@@ -256,21 +342,20 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     badge.className = `badge ${tone}`;
     text(element('device-name'), latest?.name || 'Controller');
     text(element('device-id'), identifier(device));
-    const age = latest ? Math.max(0, Math.floor((time - latest.updatedAt) / 1_000)) : 0;
-    const seen = age < 2 ? 'just now' : age < 60 ? `${age}s ago` :
-      `${Math.floor(age / 60)}m ago`;
-    text(element('last-seen'), latest ? `Last seen ${seen}` : 'Waiting for first update');
+    renderClocks(latest, time, tone === 'stale');
     banner('availability', !connected ? 'The dashboard lost its Firebase connection.' :
       device.unreadable ? 'The dashboard cannot read this controller’s status.' :
       !latest ? '' : tone === 'stale' ? 'The last reading is stale. Commands resume when the controller checks in.' :
+      latest.restorePending !== undefined ? 'Disable heat is available. Install Version 1 to use the other controls.' :
       tone !== 'online' ? 'Waiting for the controller’s command connection. You can still request Disable heat.' : '');
     text(element('temperature'), temperature(latest?.temperatureValid ? latest.temperatureC : undefined));
     text(element('temperature-note'), latest && !latest.temperatureValid ? 'Sensor reading unavailable' : '');
     text(element('target'), temperature(latest?.targetC));
     text(element('heat-mode'), latest ? latest.restorePending ? 'Heating recovery pending' :
       latest.heatEnabled ? 'Heating enabled' : 'Heating disabled' : '');
-    text(element('heater'), latest ? latest.heaterOn ? 'On' : 'Off' : '—');
-    element('heater').classList.toggle('on', latest?.heaterOn === true);
+    const heaterState = latest?.heaterOn ? 'On' : 'Off';
+    text(element('heater'), latest ? (tone === 'stale' ? `Last reported ${heaterState.toLowerCase()}` : heaterState) : '—');
+    element('heater').classList.toggle('on', tone !== 'stale' && latest?.heaterOn === true);
     text(element('heat-state'), latest ? title(latest.state) : '');
     const scale = element('temperature-scale');
     scale.hidden = !latest?.temperatureValid;
@@ -281,10 +366,15 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     text(fault, latest?.fault === 'restart_lockout' ? 'Heating interrupted. Acknowledge once the probe is healthy and cool.'
       : latest ? title(latest.fault) : '—');
     fault.classList.toggle('active-fault', !!latest && latest.fault !== 'none');
-    text(element('printer-connection'), latest ? !latest.printerConfigured ? 'Setup required' :
-      latest.printerConnected ? 'Connected' : 'Disconnected' : '—');
+    text(element('printer-connection'), printerConnection(latest));
     text(element('printer-state'), latest ? latest.printerStateKnown ? printerStates[latest.printerState] ?? 'Unknown' : 'Unknown' : '—');
     text(element('monitor-phase'), latest ? monitorPhases[latest.monitorPhase] ?? 'Unknown' : '—');
+    configurePrinter.hidden = !latest?.printerConfig;
+    configurePrinter.disabled = printerSubmitting || !canSend(device, 'printer.configure');
+    const stalePrinterDraft = printerDialog.open && printerDraftChanged(latest?.printerConfig);
+    printerSave.disabled = configurePrinter.disabled || stalePrinterDraft;
+    if (stalePrinterDraft) text(element('printer-config-error'), printerSettingsChangedMessage);
+    element('printer-config-monitor').hidden = !latest?.monitorPhase;
     text(element('firmware-version'), latest?.firmwareVersion || '—');
     text(element('update-phase'), latest ? updatePhases[latest.updatePhase] ?? 'Unknown' : '—');
     const heap = latest && tone !== 'stale' ? latest.heap : undefined;
@@ -294,7 +384,7 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     progress.hidden = !latest || latest.updateTotal === 0;
     progress.value = latest?.updateTotal ? Math.min(1, latest.updateReceived / latest.updateTotal) : 0;
     banner('update-result', latest ? updateResults[latest.updateResult] ?? '' : '');
-    element<HTMLButtonElement>('firmware-update').hidden = latest?.canUpdate !== true;
+    element<HTMLButtonElement>('firmware-update').hidden = latest?.canUpdate !== true || latest.restorePending !== undefined;
 
     if (latest && !settingEdits['heat.setTarget'] && document.activeElement !== targetInput) {
       targetInput.value = String(latest.targetC);
@@ -323,6 +413,17 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     calibrationInput.readOnly = calibrationButton.disabled;
     for (const button of commandButtons) button.disabled = !canSend(device, button.dataset.command as CommandType);
     renderResults(device);
+  }
+
+  function tick() {
+    if (!owner) return;
+    const time = now();
+    if (time < lastRenderAt || time >= nextRenderAt) {
+      render(time);
+      return;
+    }
+    const device = devices.get(selectedUid);
+    if (device) renderClocks(device.latest, time, state(device, time)[1] === 'stale');
   }
 
   function addDevice(uid: string, user: User) {
@@ -383,6 +484,7 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     element('temperature-scale').removeAttribute('style');
     element<HTMLProgressElement>('update-progress').value = 0;
     banner('availability', '');
+    banner('monitor-detail', '');
     pendingPairings.clear();
     directoryState = 'loading';
     owner = user;
@@ -430,7 +532,8 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     const command: TrackedCommand = {
       id, type: action.type, submittedSessionId: latest.sessionId,
       stage: 'sending', expiresAt: now() + COMMAND_TTL_MS, detail: '',
-      setting: field && { field, value: action.payload[field], edit: settingEdits[action.type] },
+      setting: field && action.type !== 'printer.configure'
+        ? { field, value: action.payload[field], edit: settingEdits[action.type] } : undefined,
     };
     device.commands.unshift(command);
     if (device.commands.length > 8) device.commands.pop()?.unsubscribe?.();
@@ -440,9 +543,12 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
       const result = readResult(snapshot.val(), id);
       if (!result) return;
       command.stage = result.status;
-      if (result.status === 'applied' && command.setting) {
+      if (result.status === 'applied' && (command.setting || command.type === 'printer.configure')) {
         command.stage = 'syncing';
         command.appliedAt = result.timestamp;
+      }
+      if (command.type === 'printer.configure' && (result.status === 'applied' || result.reason === 'printer_settings_changed')) {
+        device.printerSaveAppliedAt = Math.max(device.printerSaveAppliedAt ?? 0, result.timestamp);
       }
       command.detail = rejectionDetails[result.reason] ?? '';
       command.unsubscribe?.();
@@ -460,9 +566,11 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
         ...(isCommandSession(command.submittedSessionId) && { sessionId: command.submittedSessionId }),
       });
       if (!tracking()) return;
-      if (data.id !== id || !Number.isSafeInteger(data.expiresAt)) throw new Error('Invalid command receipt');
+      if (data.id !== id || !Number.isSafeInteger(data.expiresAt) || !isCommandSession(data.sessionId)) {
+        throw new Error('Invalid command receipt');
+      }
       command.expiresAt = data.expiresAt;
-      if (isCommandSession(data.sessionId)) command.acceptedSessionId = data.sessionId;
+      command.acceptedSessionId = data.sessionId;
       if (command.stage === 'sending') {
         command.stage = 'pending';
         if (action.type === 'heat.disable' && !command.submittedSessionId) {
@@ -481,6 +589,90 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
       render();
     }
   }
+
+  function updatePrinterCodeRequirement() {
+    const keepCode = printerDraft?.accessCodeSet && printerSerial.value.trim() === printerDraft.serial;
+    printerCode.required = !keepCode;
+    text(element('printer-code-help'), keepCode ? 'Leave blank to keep the saved access code.' : '');
+  }
+
+  function printerDraftChanged(config: LatestStatus['printerConfig']) {
+    return !!(printerDraft && config &&
+      (config.revision !== printerDraft.revision || config.publicKey !== printerDraft.publicKey));
+  }
+
+  configurePrinter.addEventListener('click', () => {
+    const device = devices.get(selectedUid);
+    const config = device?.latest?.printerConfig;
+    if (!device || !config || printerSubmitting || !canSend(device, 'printer.configure')) return;
+    printerDraft = config;
+    printerIpv4.value = config.ipv4;
+    printerSerial.value = config.serial;
+    printerEnabled.checked = config.serial === '' || config.enabled;
+    printerCode.value = '';
+    text(element('printer-config-error'), '');
+    updatePrinterCodeRequirement();
+    printerDialog.showModal();
+    render();
+  });
+  printerSerial.addEventListener('input', updatePrinterCodeRequirement);
+  printerDialog.addEventListener('close', () => {
+    if (printerDialog.open) return;
+    printerDraft = undefined;
+    printerCode.value = '';
+  });
+  element('close-printer-config').addEventListener('click', () => printerDialog.close());
+  element('printer-config-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const device = devices.get(selectedUid);
+    const latest = device?.latest;
+    const config = latest?.printerConfig;
+    const expectedRevision = printerDraft?.revision;
+    if (!device || !latest || !config || expectedRevision === undefined || printerSubmitting ||
+        !canSend(device, 'printer.configure')) return;
+    const feedback = element('printer-config-error');
+    if (printerDraftChanged(config)) {
+      text(feedback, printerSettingsChangedMessage);
+      return;
+    }
+    const action = readCommandAction('printer.configure', {
+      ipv4: printerIpv4.value.trim(), serial: printerSerial.value.trim(), enabled: printerEnabled.checked, expectedRevision,
+    });
+    if (action?.type !== 'printer.configure') {
+      text(feedback, 'Enter a valid IPv4 address and printer serial number.');
+      return;
+    }
+    const accessCode = printerCode.value;
+    if (!accessCode && (!config.accessCodeSet || action.payload.serial !== config.serial)) {
+      text(feedback, 'Enter the LAN access code for this printer serial number.');
+      return;
+    }
+    const revision = device.disableRevision;
+    printerSubmitting = true;
+    printerCode.value = '';
+    text(feedback, '');
+    render();
+    try {
+      if (accessCode) action.payload.sealedAccessCode = await sealPrinterAccessCode(config.publicKey, action.payload, accessCode);
+      if (!printerDialog.open || devices.get(selectedUid) !== device) return;
+      if (printerDraftChanged(device.latest?.printerConfig)) {
+        text(feedback, printerSettingsChangedMessage);
+        return;
+      }
+      if (device.latest?.sessionId !== latest.sessionId ||
+          device.disableRevision !== revision || !canSend(device, action.type)) {
+        text(feedback, 'The controller connection changed. Reopen printer configuration and try again.');
+        return;
+      }
+      printerDialog.close();
+      await send(action);
+    } catch (error) {
+      text(feedback, error instanceof RangeError ? error.message : 'Could not encrypt the LAN access code. Try again.');
+    } finally {
+      printerSubmitting = false;
+      render();
+    }
+  });
 
   element('sign-in-form').addEventListener('submit', async event => {
     event.preventDefault();
@@ -532,13 +724,12 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
         return cloud.claim({ code });
       });
       if (owner !== currentOwner) return;
+      if (!isUid(data.deviceUid) || !Number.isSafeInteger(data.expiresAt)) throw new Error('Invalid pairing receipt');
       for (const [uid, expiresAt] of pendingPairings) {
         if (expiresAt <= submittedAt) pendingPairings.delete(uid);
       }
       if (!devices.has(data.deviceUid)) {
-        const expiresAt = data.expiresAt;
-        pendingPairings.set(data.deviceUid, expiresAt !== undefined && Number.isSafeInteger(expiresAt)
-          ? expiresAt : now() + PAIRING_CODE_TTL_MS);
+        pendingPairings.set(data.deviceUid, data.expiresAt);
       }
       pairDialog.close();
       render();
@@ -566,6 +757,9 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
   });
   restartInput.addEventListener('input', () => { settingEdits['heat.setRestart'] = Symbol(); });
   calibrationInput.addEventListener('input', () => { settingEdits['sensor.setCalibration'] = Symbol(); });
+  for (const input of [targetInput, restartInput, calibrationInput]) {
+    input.addEventListener('blur', () => render());
+  }
   element('target-form').addEventListener('submit', event => {
     event.preventDefault();
     const action = readCommandAction('heat.setTarget', { targetC: targetInput.valueAsNumber });
@@ -591,7 +785,7 @@ function mount(cloud: ReturnType<typeof connectCloud>) {
     signInButton.disabled = false;
     setOwner(user);
   });
-  setInterval(render, 1_000);
+  setInterval(tick, 1_000);
 }
 
 try {

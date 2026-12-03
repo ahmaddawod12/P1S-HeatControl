@@ -1,12 +1,18 @@
-/* Monitor P1S rules from docs/superpowers/specs/2026-11-07-monitor-p1s-design.md. */
+/* Monitor P1S state transitions and heat permits. */
 #include "printer_monitor.h"
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 static printer_link_status_t link(bool connected, bool known,
                                   printer_run_state_t state, uint64_t received) {
-  return (printer_link_status_t){.connected = connected, .state_known = known,
-                                 .state = state, .received_ms = received};
+  printer_link_status_t l = {.connected = connected, .state_known = known,
+                             .state = state, .received_ms = received};
+  if (known && (state == PRINTER_RUN_RUNNING || state == PRINTER_RUN_PAUSED)) {
+    strcpy(l.job_id, "17001");
+    l.job_id_current = true;
+  }
+  return l;
 }
 static printer_link_status_t at(printer_run_state_t state, uint64_t received) {
   return link(true, true, state, received);
@@ -113,19 +119,25 @@ static void wait_timeout(void) {
   assert(m.phase == PRINTER_MONITOR_WATCHING);
   assert(printer_monitor_wait_remaining(&m, 7200000) == 0);
 }
-static void disconnect_holds_then_recovers(void) {
+static void disconnect_keeps_an_existing_permit(void) {
   printer_monitor_status_t m = started(PRINTER_RUN_RUNNING, 0);
   const printer_link_status_t down = link(false, false, PRINTER_RUN_UNKNOWN, 0);
   printer_monitor_step(&m, &down, 1000);
-  assert(m.phase == PRINTER_MONITOR_WATCHING && m.hold == PRINTER_HOLD_DISCONNECTED);
-  assert(!printer_monitor_heat_allowed(&m));
+  assert(m.phase == PRINTER_MONITOR_WATCHING && printer_monitor_heat_allowed(&m));
+  assert(m.permit_until_ms == 1000 + PRINTER_MONITOR_PERMIT_MS);
   step(&m, PRINTER_RUN_RUNNING, 2000);
   assert(m.hold == PRINTER_HOLD_NONE && printer_monitor_heat_allowed(&m));
 
   m = started(PRINTER_RUN_FINISHED, 0);
-  printer_monitor_step(&m, &down, 1000);
+  const uint64_t deadline = 1000 + PRINTER_MONITOR_RECOVERY_MS;
+  for (uint64_t t = 1000; t < deadline; t += 1000) {
+    printer_monitor_step(&m, &down, t);
+    assert(printer_monitor_heat_allowed(&m));
+  }
+  assert(m.permit_until_ms == deadline);
+  printer_monitor_step(&m, &down, deadline);
   assert(m.phase == PRINTER_MONITOR_WAITING && m.hold == PRINTER_HOLD_DISCONNECTED);
-  step(&m, PRINTER_RUN_FINISHED, 2000);
+  step(&m, PRINTER_RUN_FINISHED, deadline + 1000);
   assert(m.phase == PRINTER_MONITOR_WAITING && printer_monitor_heat_allowed(&m));
 }
 static void finish_seen_after_reconnect(void) {
@@ -135,20 +147,111 @@ static void finish_seen_after_reconnect(void) {
   step(&m, PRINTER_RUN_FINISHED, 600000);
   assert(m.phase == PRINTER_MONITOR_OFF && m.last_end == PRINTER_MONITOR_END_FINISHED);
 }
-static void unknown_state_holds(void) {
-  printer_monitor_status_t m = started(PRINTER_RUN_RUNNING, 0);
-  printer_link_status_t l = link(true, false, PRINTER_RUN_UNKNOWN, 500);
-  printer_monitor_step(&m, &l, 1000);
-  assert(m.phase == PRINTER_MONITOR_WATCHING && m.hold == PRINTER_HOLD_UNKNOWN);
-  l = link(true, true, PRINTER_RUN_UNKNOWN, 1500);
-  printer_monitor_step(&m, &l, 2000);
+
+static void reconnect_checks_the_original_job(void) {
+  printer_monitor_status_t m = started(PRINTER_RUN_RUNNING, 1000);
+  printer_link_status_t l = at(PRINTER_RUN_RUNNING, 302000);
+  /* The coordinator never saw the intermediate disconnected status. */
+  l.connection_epoch = 1;
+  l.job_id_current = false;
+  printer_monitor_step(&m, &l, 302000);
+  assert(m.phase == PRINTER_MONITOR_WATCHING && m.hold == PRINTER_HOLD_JOB_UNVERIFIED);
+  assert(!printer_monitor_heat_allowed(&m) && m.permit_until_ms == 0);
+
+  l.job_id_current = true;
+  printer_monitor_step(&m, &l, 303000);
+  assert(printer_monitor_heat_allowed(&m));
+
+  l.connection_epoch = 2;
+  strcpy(l.job_id, "17002");
+  printer_monitor_step(&m, &l, 304000);
+  assert(m.phase == PRINTER_MONITOR_OFF && m.last_end == PRINTER_MONITOR_END_JOB_CHANGED);
+  assert(printer_monitor_end_disables_heating(m.last_end));
+}
+
+static void later_id_cannot_prove_a_print_that_started_unidentified(void) {
+  printer_monitor_status_t m;
+  printer_monitor_init(&m);
+  printer_link_status_t l = at(PRINTER_RUN_RUNNING, 1000);
+  l.job_id_current = false;
+  l.job_id[0] = '\0';
+  assert(printer_monitor_start(&m, &l, 1000) && printer_monitor_heat_allowed(&m));
+
+  l = at(PRINTER_RUN_RUNNING, 302000);
+  l.connection_epoch = 1;
+  printer_monitor_step(&m, &l, 302000);
+  assert(m.phase == PRINTER_MONITOR_WATCHING && m.hold == PRINTER_HOLD_JOB_UNVERIFIED);
+  assert(!printer_monitor_heat_allowed(&m) && m.permit_until_ms == 0);
+}
+static void reconnects_and_deltas_do_not_extend_recovery(void) {
+  printer_monitor_status_t m = started(PRINTER_RUN_RUNNING, 1000);
+  printer_link_status_t l = link(false, false, PRINTER_RUN_UNKNOWN, 0);
+  l.last_known_state = PRINTER_RUN_RUNNING;
+  const uint64_t deadline = 1000 + PRINTER_REPORT_SILENCE_MS;
+  for (uint64_t t = 2000; t < deadline; t += 1000) {
+    if (t % 30000 == 0) {
+      l.connected = !l.connected;
+      ++l.connection_epoch;
+    }
+    l.received_ms = t;
+    printer_monitor_step(&m, &l, t);
+    assert(m.phase == PRINTER_MONITOR_WATCHING && printer_monitor_heat_allowed(&m));
+  }
+  assert(m.permit_until_ms == deadline);
+  l.connected = true;
+  printer_monitor_step(&m, &l, deadline);
   assert(m.hold == PRINTER_HOLD_UNKNOWN && !printer_monitor_heat_allowed(&m));
+  ++l.connection_epoch;
+  printer_monitor_step(&m, &l, deadline + 1000);
+  assert(m.permit_until_ms == 0);
+  step(&m, PRINTER_RUN_RUNNING, deadline + 2000);
+  assert(printer_monitor_heat_allowed(&m));
+}
+static void near_finish_shortens_recovery(void) {
+  printer_monitor_status_t m = started(PRINTER_RUN_RUNNING, 1000);
+  printer_link_status_t down = link(false, false, PRINTER_RUN_UNKNOWN, 0);
+  down.has_estimated_finish = true;
+  down.estimated_finish_ms = 62000;
+  for (uint64_t t = 2000; t < 62000; t += 1000) {
+    printer_monitor_step(&m, &down, t);
+    assert(printer_monitor_heat_allowed(&m));
+  }
+  assert(m.permit_until_ms == 62000);
+  down.estimated_finish_ms = 122000;
+  printer_monitor_step(&m, &down, 62000);
+  assert(m.hold == PRINTER_HOLD_DISCONNECTED && m.permit_until_ms == 0);
+  step(&m, PRINTER_RUN_RUNNING, 63000);
+  assert(printer_monitor_heat_allowed(&m));
+}
+static void unknown_does_not_restart_after_permit_expires(void) {
+  printer_monitor_status_t m = started(PRINTER_RUN_RUNNING, 0);
+  const printer_link_status_t unknown = link(true, false, PRINTER_RUN_UNKNOWN, 0);
+  printer_monitor_step(&m, &unknown, PRINTER_MONITOR_PERMIT_MS + 1);
+  assert(!printer_monitor_heat_allowed(&m) && m.permit_until_ms == 0);
+
+  m = started(PRINTER_RUN_PAUSED, 0);
+  printer_monitor_step(&m, &unknown, 1000);
+  assert(!printer_monitor_heat_allowed(&m) && m.permit_until_ms == 0);
+}
+static void hidden_start_retains_the_preheat_deadline(void) {
+  printer_monitor_status_t m = started(PRINTER_RUN_IDLE, 0);
+  const uint64_t deadline = PRINTER_MONITOR_WAIT_MS;
+  step(&m, PRINTER_RUN_IDLE, deadline - 2000);
+  printer_link_status_t unknown = link(true, false, PRINTER_RUN_UNKNOWN, deadline - 1000);
+  unknown.last_known_state = PRINTER_RUN_PREPARING;
+  unknown.started_prints = 1;
+  printer_monitor_step(&m, &unknown, deadline - 1000);
+  assert(m.phase == PRINTER_MONITOR_WATCHING && printer_monitor_heat_allowed(&m));
+  assert(m.permit_until_ms == deadline);
+  printer_monitor_step(&m, &unknown, deadline);
+  assert(m.phase == PRINTER_MONITOR_WATCHING && m.hold == PRINTER_HOLD_UNKNOWN);
 }
 static void silence_rule(void) {
   printer_monitor_status_t m = started(PRINTER_RUN_RUNNING, 1000);
   printer_link_status_t l = at(PRINTER_RUN_RUNNING, 1000);
   printer_monitor_step(&m, &l, 300999);
   assert(m.hold == PRINTER_HOLD_NONE);
+  assert(m.permit_until_ms == 301000);
   printer_monitor_step(&m, &l, 301000);
   assert(m.hold == PRINTER_HOLD_DISCONNECTED && m.phase == PRINTER_MONITOR_WATCHING);
   l.received_ms = 301500;
@@ -183,9 +286,14 @@ int main(void) {
   failed_from_paused_and_prepare();
   idle_after_active_ends();
   wait_timeout();
-  disconnect_holds_then_recovers();
+  disconnect_keeps_an_existing_permit();
   finish_seen_after_reconnect();
-  unknown_state_holds();
+  reconnect_checks_the_original_job();
+  later_id_cannot_prove_a_print_that_started_unidentified();
+  reconnects_and_deltas_do_not_extend_recovery();
+  near_finish_shortens_recovery();
+  unknown_does_not_restart_after_permit_expires();
+  hidden_start_retains_the_preheat_deadline();
   silence_rule();
   stop_reasons();
   puts("printer_monitor: PASS");

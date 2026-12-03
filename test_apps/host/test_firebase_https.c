@@ -10,6 +10,7 @@
 #include "freertos/task.h"
 #include "lwip/dns.h"
 #include "lwip/tcpip.h"
+#include "wifi_manager.h"
 
 typedef enum { FAST, SLOW_DNS, SLOW_HANDSHAKE, SLOW_WRITE, SLOW_HEADERS, SLOW_BODY } timing_t;
 typedef enum {
@@ -36,6 +37,9 @@ static struct http_fixture {
     size_t length;
     size_t offset;
     int64_t now_us;
+    int64_t request_deadline_us;
+    int64_t wifi_changes_at_us;
+    uint32_t wifi_generation;
     int budget_ms;
     int64_t header_step_us;
     timing_t timing;
@@ -44,6 +48,9 @@ static struct http_fixture {
     bool complete;
     bool cleaned_up;
     bool transport_destroyed;
+    int reply_code;
+    bool persistent, drop_on_reuse;
+    unsigned tls_connects, tls_writes, url_changes;
 } fixture;
 
 static struct esp_tls { bool open; } tls;
@@ -53,6 +60,12 @@ static dns_found_callback late_dns;
 static void *late_dns_arg;
 
 int64_t esp_timer_get_time(void) { return fixture.now_us; }
+bool wifi_manager_connection_generation(uint32_t *generation)
+{
+    *generation = fixture.wifi_generation;
+    if (fixture.wifi_changes_at_us && fixture.now_us >= fixture.wifi_changes_at_us) ++*generation;
+    return true;
+}
 esp_err_t esp_crt_bundle_attach(void *config) { (void) config; return ESP_OK; }
 void vTaskDelay(TickType_t ticks) { fixture.now_us += ticks * 4000LL; }
 
@@ -116,6 +129,7 @@ esp_tls_t *esp_tls_init(void)
     assert(!tls.open);
     if (fixture.allocation == ALLOC_TLS_FAIL) return NULL;
     tls.open = true;
+    ++fixture.tls_connects;
     return &tls;
 }
 
@@ -126,7 +140,8 @@ int esp_tls_conn_new_async(const char *address, int length, int port, const esp_
     assert(strcmp(address, "192.0.2.1") == 0 && length == (int) strlen(address) && port == 443);
     assert(config->non_block && config->crt_bundle_attach == esp_crt_bundle_attach);
     assert(strcmp(config->common_name, fixture.host) == 0);
-    assert(config->timeout_ms == (fixture.budget_ms * 1000LL - fixture.now_us) / 1000);
+    const int64_t deadline = fixture.request_deadline_us ? fixture.request_deadline_us : fixture.budget_ms * 1000LL;
+    assert(config->timeout_ms == (deadline - fixture.now_us) / 1000);
     assert((config->keep_alive_cfg != NULL) == (fixture.method == HTTP_METHOD_GET));
     if (fixture.timing != SLOW_HANDSHAKE) return 1;
     fixture.now_us += 3996000;
@@ -136,6 +151,7 @@ int esp_tls_conn_new_async(const char *address, int length, int port, const esp_
 ssize_t esp_tls_conn_write(esp_tls_t *connection, const void *data, size_t length)
 {
     assert(connection == &tls && tls.open && length == 2 && memcmp(data, "{}", length) == 0);
+    ++fixture.tls_writes;
     return fixture.timing == SLOW_WRITE ? ESP_TLS_ERR_SSL_WANT_WRITE : (ssize_t) length;
 }
 
@@ -167,6 +183,7 @@ int esp_tls_conn_destroy(esp_tls_t *connection)
 
 esp_transport_handle_t esp_transport_init(void)
 {
+    fixture.transport_destroyed = false;
     return fixture.allocation == ALLOC_TRANSPORT_FAIL ? NULL : &transport;
 }
 
@@ -222,9 +239,27 @@ esp_err_t esp_http_client_set_header(esp_http_client_handle_t client, const char
     return ESP_OK;
 }
 
+esp_err_t esp_http_client_set_url(esp_http_client_handle_t client, const char *url)
+{
+    assert(client == &fixture && tls.open && fixture.method == HTTP_METHOD_PUT);
+    assert(strcmp(url, fixture.url) != 0);
+    fixture.url = url;
+    ++fixture.url_changes;
+    return ESP_OK;
+}
+
 esp_err_t esp_http_client_open(esp_http_client_handle_t client, int length)
 {
     assert(client == &fixture && length == (fixture.method == HTTP_METHOD_GET ? 0 : 2));
+    if (tls.open) {
+        assert(fixture.persistent);
+        if (fixture.drop_on_reuse) {
+            fixture.drop_on_reuse = false;
+            fixture.now_us += 1650000;
+            return ESP_FAIL;
+        }
+        return ESP_OK;
+    }
     return transport.connect(&transport, fixture.host, 443, fixture.budget_ms) == 0 ? ESP_OK : ESP_FAIL;
 }
 
@@ -248,8 +283,10 @@ int64_t esp_http_client_fetch_headers(esp_http_client_handle_t client)
     if (client->timing == SLOW_BODY) client->now_us += 4000000;
     return (int64_t) client->length;
 }
-int esp_http_client_get_status_code(esp_http_client_handle_t client) { (void) client; return 200; }
+int esp_http_client_get_status_code(esp_http_client_handle_t client)
+{ return client->reply_code ? client->reply_code : 200; }
 bool esp_http_client_is_complete_data_received(esp_http_client_handle_t client) { return client->complete; }
+bool esp_http_client_is_persistent_connection(esp_http_client_handle_t client) { return client->persistent; }
 
 int esp_http_client_read(esp_http_client_handle_t client, char *buffer, int capacity)
 {
@@ -362,6 +399,95 @@ static void requests_recover_after_allocation_failures(void)
     }
 }
 
+static void uploads_reuse_only_a_complete_persistent_response(void)
+{
+    const char *result_url = "https://demo.firebaseio.com/devices/example/results/id.json?print=silent";
+    const char *status_url = "https://demo.firebaseio.com/devices/example/latest.json?print=silent";
+    const struct {
+        int first_status;
+        bool complete, persistent, drop_on_reuse, can_reuse;
+        unsigned tls_connects;
+    } cases[] = {
+        {.first_status = 204, .complete = true, .persistent = true, .can_reuse = true, .tls_connects = 1},
+        {.first_status = 204, .complete = true, .tls_connects = 2},
+        {.first_status = 204, .persistent = true, .tls_connects = 2},
+        {.first_status = 401, .complete = true, .persistent = true, .tls_connects = 2},
+        {.first_status = 204, .complete = true, .persistent = true, .drop_on_reuse = true,
+            .can_reuse = true, .tls_connects = 2},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        fixture = (struct http_fixture){.url = result_url, .host = "demo.firebaseio.com", .method = HTTP_METHOD_PUT,
+            .budget_ms = 12000, .reply_code = cases[i].first_status, .persistent = cases[i].persistent,
+            .complete = cases[i].complete};
+        firebase_https_connection_t wire = {0};
+        int status;
+        assert(firebase_https_put(&wire, result_url, "{}", 0, &status) == ESP_OK && status == cases[i].first_status);
+        assert((wire.http != NULL) == cases[i].can_reuse && tls.open == cases[i].can_reuse);
+
+        if (!cases[i].can_reuse) fixture.url = status_url;
+        fixture.complete = true;
+        fixture.reply_code = 204;
+        fixture.now_us = 250000;
+        fixture.request_deadline_us = 12250000;
+        fixture.drop_on_reuse = cases[i].drop_on_reuse;
+        assert(firebase_https_put(&wire, status_url, "{}", 0, &status) == ESP_OK && status == 204);
+        assert(fixture.url_changes == (cases[i].can_reuse ? 1U : 0U));
+        assert(fixture.tls_connects == cases[i].tls_connects && fixture.tls_writes == 2);
+        firebase_https_cleanup(&wire);
+        assert(!wire.http && !tls.open && fixture.transport_destroyed);
+    }
+}
+
+static void stale_uploads_stop_when_wifi_changes(void)
+{
+    const char *url = "https://demo.firebaseio.com/devices/example/latest.json?print=silent";
+    const timing_t stalls[] = {SLOW_DNS, SLOW_WRITE};
+    for (size_t i = 0; i < sizeof(stalls) / sizeof(stalls[0]); ++i) {
+        fixture = (struct http_fixture) {
+            .url = url, .host = "demo.firebaseio.com", .method = HTTP_METHOD_PUT,
+            .budget_ms = 12000, .reply_code = 204, .complete = true, .timing = stalls[i],
+            .wifi_generation = 9, .wifi_changes_at_us = 200000,
+        };
+        firebase_https_connection_t wire = {0};
+        int status;
+        assert(firebase_https_put(&wire, url, "{}", 9, &status) == ESP_ERR_TIMEOUT);
+        assert(!wire.http && !tls.open && fixture.cleaned_up && fixture.now_us <= 300000);
+        if (stalls[i] == SLOW_DNS) {
+            assert(semaphore_live && late_dns && fixture.tls_connects == 0);
+            const ip_addr_t address = {.address = 1};
+            late_dns(fixture.host, &address, late_dns_arg);
+            late_dns = NULL;
+        }
+        assert(!semaphore_live);
+        assert(firebase_https_put(&wire, url, "{}", 9, &status) == ESP_ERR_INVALID_STATE);
+        assert(!wire.http && status == 0);
+
+        fixture.timing = FAST;
+        fixture.request_deadline_us = fixture.now_us + fixture.budget_ms * 1000LL;
+        assert(firebase_https_put(&wire, url, "{}", 10, &status) == ESP_OK && status == 204);
+        assert(!wire.http && !tls.open);
+    }
+}
+
+static void old_persistent_upload_is_closed_before_reuse(void)
+{
+    const char *url = "https://demo.firebaseio.com/devices/example/latest.json?print=silent";
+    fixture = (struct http_fixture) {
+        .url = url, .host = "demo.firebaseio.com", .method = HTTP_METHOD_PUT,
+        .budget_ms = 12000, .reply_code = 204, .complete = true, .persistent = true,
+        .wifi_generation = 7,
+    };
+    firebase_https_connection_t wire = {0};
+    int status;
+    assert(firebase_https_put(&wire, url, "{}", 7, &status) == ESP_OK && status == 204);
+    assert(wire.http && tls.open && fixture.tls_connects == 1);
+    ++fixture.wifi_generation;
+    assert(firebase_https_put(&wire, url, "{}", 8, &status) == ESP_OK && status == 204);
+    assert(fixture.cleaned_up && fixture.tls_connects == 2 && fixture.url_changes == 0);
+    firebase_https_cleanup(&wire);
+    assert(!wire.http && !tls.open);
+}
+
 int main(void)
 {
     const char body[] = "{\"expiresIn\":\"3600\"}";
@@ -385,6 +511,9 @@ int main(void)
     test_request(url, HTTP_METHOD_PUT, body, sizeof(body) - 1, sizeof(body), true, FAST, ESP_OK);
     stream_headers_share_budget_with_the_redirect();
     requests_recover_after_allocation_failures();
+    uploads_reuse_only_a_complete_persistent_response();
+    stale_uploads_stop_when_wifi_changes();
+    old_persistent_upload_is_closed_before_reuse();
     puts("Firebase HTTPS response handling passed");
     return 0;
 }

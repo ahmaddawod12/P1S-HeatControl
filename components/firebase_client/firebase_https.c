@@ -18,8 +18,10 @@
 #include "freertos/task.h"
 #include "lwip/dns.h"
 #include "lwip/tcpip.h"
+#include "wifi_manager.h"
 
 #define REQUEST_BUDGET_MS 12000
+#define DNS_CANCEL_POLL_MS 100
 
 typedef struct {
     SemaphoreHandle_t done;
@@ -29,10 +31,17 @@ typedef struct {
     char host[];
 } dns_query_t;
 
+static bool wifi_connection_current(uint32_t generation)
+{
+    uint32_t current;
+    return wifi_manager_connection_generation(&current) && current == generation;
+}
+
 static int remaining_ms(const firebase_https_connection_t *wire)
 {
     const int64_t left_us = wire->deadline_us - esp_timer_get_time();
-    return left_us > 0 ? (int) (left_us / 1000) : 0;
+    return left_us >= 1000 && wifi_connection_current(wire->wifi_generation)
+        ? (int) (left_us / 1000) : 0;
 }
 
 /* The DNS callback owns its reference even if the caller stops waiting. */
@@ -83,13 +92,17 @@ static esp_err_t resolve_address(const firebase_https_connection_t *wire, const 
 
     esp_err_t result = ESP_ERR_NO_MEM;
     if (tcpip_try_callback(start_dns_query, query) == ERR_OK) {
-        const int left = remaining_ms(wire);
-        const TickType_t ticks = pdMS_TO_TICKS(left);
-        if (!left || xSemaphoreTake(query->done, ticks ? ticks : 1) != pdTRUE) {
-            result = ESP_ERR_TIMEOUT;
-        } else {
-            result = query->resolved && ipaddr_ntoa_r(&query->address, address, IPADDR_STRLEN_MAX)
-                ? ESP_OK : ESP_ERR_NOT_FOUND;
+        result = ESP_ERR_TIMEOUT;
+        int left;
+        while ((left = remaining_ms(wire)) > 0) {
+            const TickType_t ticks = pdMS_TO_TICKS(left < DNS_CANCEL_POLL_MS ? left : DNS_CANCEL_POLL_MS);
+            if (xSemaphoreTake(query->done, ticks ? ticks : 1) == pdTRUE) {
+                if (remaining_ms(wire)) {
+                    result = query->resolved && ipaddr_ntoa_r(&query->address, address, IPADDR_STRLEN_MAX)
+                        ? ESP_OK : ESP_ERR_NOT_FOUND;
+                }
+                break;
+            }
         }
     } else {
         release_dns_query(query);
@@ -173,11 +186,12 @@ static int close_wire(esp_transport_handle_t transport)
     return 0;
 }
 
-esp_err_t firebase_https_init(firebase_https_connection_t *connection,
-                             esp_http_client_method_t method, const char *url, int budget_ms)
+static esp_err_t init_connection(firebase_https_connection_t *connection, esp_http_client_method_t method,
+                                 const char *url, int budget_ms, uint32_t wifi_generation)
 {
     *connection = (firebase_https_connection_t) {
         .deadline_us = esp_timer_get_time() + budget_ms * 1000LL,
+        .wifi_generation = wifi_generation,
         .keep_alive = method == HTTP_METHOD_GET,
     };
     esp_transport_handle_t transport = esp_transport_init();
@@ -202,28 +216,35 @@ esp_err_t firebase_https_init(firebase_https_connection_t *connection,
     return ESP_OK;
 }
 
+esp_err_t firebase_https_init(firebase_https_connection_t *connection,
+                             esp_http_client_method_t method, const char *url, int budget_ms)
+{
+    uint32_t generation;
+    if (!wifi_manager_connection_generation(&generation)) {
+        *connection = (firebase_https_connection_t){0};
+        return ESP_ERR_INVALID_STATE;
+    }
+    return init_connection(connection, method, url, budget_ms, generation);
+}
+
 void firebase_https_cleanup(firebase_https_connection_t *connection)
 {
     if (connection->http) esp_http_client_cleanup(connection->http);
     if (connection->transport) esp_transport_destroy(connection->transport);
+    *connection = (firebase_https_connection_t){0};
 }
 
-esp_err_t firebase_https_request(esp_http_client_method_t method, const char *url,
-                                const char *content_type, const char *body,
-                                char *response, size_t capacity, int *status)
+static esp_err_t request_on_connection(firebase_https_connection_t *wire, const char *content_type,
+                                       const char *body, char *response, size_t capacity, int *status)
 {
-    *status = 0;
-    if (response && capacity) response[0] = '\0';
-    firebase_https_connection_t wire;
-    esp_err_t err = firebase_https_init(&wire, method, url, REQUEST_BUDGET_MS);
-    if (err != ESP_OK) return err;
-    esp_http_client_handle_t client = wire.http;
-    err = esp_http_client_set_header(client, "Content-Type", content_type);
+    if (!remaining_ms(wire)) return ESP_ERR_TIMEOUT;
+    esp_http_client_handle_t client = wire->http;
+    esp_err_t err = esp_http_client_set_header(client, "Content-Type", content_type);
     const size_t length = body ? strlen(body) : 0;
     if (err == ESP_OK) err = esp_http_client_open(client, (int) length);
     size_t sent = 0;
     while (err == ESP_OK && sent < length) {
-        if (!remaining_ms(&wire)) {
+        if (!remaining_ms(wire)) {
             err = ESP_ERR_TIMEOUT;
             break;
         }
@@ -243,7 +264,7 @@ esp_err_t firebase_https_request(esp_http_client_method_t method, const char *ur
     if (err == ESP_OK && response && capacity && *status != 204 && *status != 202) {
         size_t used = 0;
         for (;;) {
-            if (!remaining_ms(&wire)) { err = ESP_ERR_TIMEOUT; break; }
+            if (!remaining_ms(wire)) { err = ESP_ERR_TIMEOUT; break; }
             /* fetch_headers may already have received and cached the body. */
             char overflow;
             const size_t room = capacity - 1 - used;
@@ -260,9 +281,61 @@ esp_err_t firebase_https_request(esp_http_client_method_t method, const char *ur
         }
         response[used] = '\0';
     }
-    if (!remaining_ms(&wire)) err = ESP_ERR_TIMEOUT;
-    else if (wire.connect_error != ESP_OK) err = wire.connect_error;
+    if (!remaining_ms(wire)) err = ESP_ERR_TIMEOUT;
+    else if (wire->connect_error != ESP_OK) err = wire->connect_error;
+    return err;
+}
+
+esp_err_t firebase_https_request(esp_http_client_method_t method, const char *url,
+                                const char *content_type, const char *body,
+                                char *response, size_t capacity, int *status)
+{
+    *status = 0;
+    if (response && capacity) response[0] = '\0';
+    firebase_https_connection_t wire;
+    esp_err_t err = firebase_https_init(&wire, method, url, REQUEST_BUDGET_MS);
+    if (err != ESP_OK) return err;
+    err = request_on_connection(&wire, content_type, body, response, capacity, status);
     firebase_https_cleanup(&wire);
+    return err;
+}
+
+static esp_err_t put_on_connection(firebase_https_connection_t *wire, const char *url, const char *body,
+                                  int64_t deadline_us, uint32_t wifi_generation, int *status)
+{
+    *status = 0;
+    const esp_err_t err = wire->http ? esp_http_client_set_url(wire->http, url) :
+        init_connection(wire, HTTP_METHOD_PUT, url, REQUEST_BUDGET_MS, wifi_generation);
+    if (err != ESP_OK) return err;
+    wire->deadline_us = deadline_us;
+    wire->connect_error = ESP_OK;
+    return request_on_connection(wire, "application/json", body, NULL, 0, status);
+}
+
+esp_err_t firebase_https_put(firebase_https_connection_t *wire, const char *url,
+                            const char *body, uint32_t wifi_generation, int *status)
+{
+    *status = 0;
+    if (!wifi_connection_current(wifi_generation)) {
+        firebase_https_cleanup(wire);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (wire->http && wire->wifi_generation != wifi_generation) firebase_https_cleanup(wire);
+    const int64_t deadline_us = esp_timer_get_time() + REQUEST_BUDGET_MS * 1000LL;
+    const bool reused = wire->http != NULL;
+    esp_err_t err = put_on_connection(wire, url, body, deadline_us, wifi_generation, status);
+    /* A server can close a persistent socket between requests. Retry the
+     * idempotent PUT once on a fresh socket within its original budget. */
+    if (reused && err != ESP_OK && *status < 100 && esp_timer_get_time() < deadline_us &&
+        wifi_connection_current(wifi_generation)) {
+        firebase_https_cleanup(wire);
+        err = put_on_connection(wire, url, body, deadline_us, wifi_generation, status);
+    }
+    if (err != ESP_OK || *status != 204 ||
+        !esp_http_client_is_complete_data_received(wire->http) ||
+        !esp_http_client_is_persistent_connection(wire->http)) {
+        firebase_https_cleanup(wire);
+    }
     return err;
 }
 

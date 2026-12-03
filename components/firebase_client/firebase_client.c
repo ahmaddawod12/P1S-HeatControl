@@ -18,6 +18,7 @@
 #include "esp_timer.h"
 #include "firebase_commands.h"
 #include "firebase_https.h"
+#include "firebase_printer_config.h"
 #include "firebase_protocol.h"
 #include "firmware_update.h"
 #include "freertos/FreeRTOS.h"
@@ -35,10 +36,9 @@
 #define CLOCK_SYNC_STARTUP_DELAY_MS 0U
 #endif
 #define CLOCK_SYNC_TIMEOUT_MS (4500U + CLOCK_SYNC_STARTUP_DELAY_MS)
-#define STATUS_INTERVAL_MS 15000U
+#define STATUS_INTERVAL_MS 10000U
 #define RESULT_RETRY_MS 5000U
 #define PAIR_POLL_MS 3000U
-#define RECOVERY_REGISTRATION_RETRY_MS 30000U
 #define ACCOUNT_DISABLED_RETRY_MS 60000U
 #define TOKEN_REFRESH_MARGIN_MS 60000U
 #define CLOUD_TASK_STACK 9216U
@@ -69,15 +69,21 @@ typedef struct {
     char response[4096];
     uint64_t token_deadline, refresh_at, pairing_deadline;
     uint64_t next_status_at, status_retry_at, result_retry_at, retry_at;
-    uint64_t clock_retry_at, recovery_retry_at;
+    uint64_t clock_retry_at;
+    uint64_t uploaded_recovery_until_ms;
     size_t failures, status_failures;
+    uint32_t wifi_generation;
     unsigned token_generation, result_token_generation;
     heat_fault_t uploaded_fault;
+    printer_monitor_phase_t uploaded_monitor_phase;
+    printer_hold_t uploaded_monitor_hold;
+    printer_monitor_end_t uploaded_monitor_end;
+    printer_link_failure_t uploaded_printer_failure;
     firebase_command_status_t uploaded_channel;
-    bool uploaded_restore_pending;
+    bool uploaded_printer_connected, uploaded_printer_state_known;
     bool storage_error, refresh_rejected, recovery_rejected, account_disabled;
     bool uploaded, result_requested_refresh;
-    bool clock_synced;
+    bool clock_synced, wifi_ready;
 } firebase_client_state_t;
 
 static uint64_t now_ms(void)
@@ -92,8 +98,7 @@ static bool has_session(const firebase_client_state_t *client)
 
 static bool pairing_needs_usb(const firebase_client_state_t *client)
 {
-    return client->storage_error || (client->refresh_rejected &&
-        (!client->session.recovery_key[0] || client->recovery_rejected));
+    return client->storage_error || (client->refresh_rejected && client->recovery_rejected);
 }
 
 static void publish_pairing(const firebase_client_state_t *client)
@@ -122,12 +127,12 @@ static setup_pairing_state_t get_pairing_code(char code[SETUP_PAIRING_CODE_BYTES
 
 static esp_err_t save_session(firebase_client_state_t *client, const char *uid, bool pairing_pending)
 {
-    const bool needs_key = !client->session.recovery_key[0] || strcmp(client->session.uid, uid) != 0;
-    if (needs_key || client->session.pairing_pending != pairing_pending ||
+    const bool new_enrollment = !client->session.uid[0];
+    if (new_enrollment || client->session.pairing_pending != pairing_pending ||
         strcmp(client->session.refresh_token, client->tokens.refresh_token) != 0) {
         device_firebase_session_t next = client->session;
         next.pairing_pending = pairing_pending;
-        if (needs_key) {
+        if (new_enrollment) {
             static const char hex[] = "0123456789abcdef";
             uint8_t random[(sizeof(next.recovery_key) - 1U) / 2U];
             esp_fill_random(random, sizeof(random));
@@ -136,7 +141,7 @@ static esp_err_t save_session(firebase_client_state_t *client, const char *uid, 
                 next.recovery_key[2 * i + 1] = hex[random[i] & 15U];
             }
             next.recovery_key[sizeof(next.recovery_key) - 1U] = '\0';
-            next.recovery_pending = true;
+            next.pairing_provisional = true;
         }
         strcpy(next.database_url, DATABASE_URL);
         strcpy(next.uid, uid);
@@ -156,16 +161,11 @@ static esp_err_t save_session(firebase_client_state_t *client, const char *uid, 
     return ESP_OK;
 }
 
-static bool has_provisional_enrollment(const firebase_client_state_t *client)
-{
-    return client->session.pairing_pending && client->session.recovery_pending;
-}
-
 static void reject_enrollment(firebase_client_state_t *client)
 {
     client->account_disabled = false;
     client->refresh_rejected = true;
-    if (has_provisional_enrollment(client)) {
+    if (client->session.pairing_provisional) {
         /* Start a new claim once the server has expired an unconfirmed identity. */
         memset(&client->session, 0, sizeof(client->session));
         client->refresh_rejected = false;
@@ -286,29 +286,36 @@ static esp_err_t finish_pairing(firebase_client_state_t *client)
     if (err != ESP_OK) return err;
     if (firebase_pairing_account_disabled(status, client->response)) return mark_account_disabled(client);
     if (status == 401) client->refresh_at = 0;
-    if (has_provisional_enrollment(client) && firebase_pairing_recovery_rejected(status, client->response)) {
+    if (client->session.pairing_provisional && firebase_pairing_recovery_rejected(status, client->response)) {
         reject_enrollment(client);
     }
     if (status != 204) return ESP_ERR_INVALID_RESPONSE;
 
     const bool pairing_pending = client->session.pairing_pending;
-    const bool recovery_pending = client->session.recovery_pending;
+    const bool pairing_provisional = client->session.pairing_provisional;
     client->session.pairing_pending = false;
-    client->session.recovery_pending = false;
+    client->session.pairing_provisional = false;
     const esp_err_t saved = device_config_save_firebase(&client->session);
     if (saved != ESP_OK) {
         client->session.pairing_pending = pairing_pending;
-        client->session.recovery_pending = recovery_pending;
+        client->session.pairing_provisional = pairing_provisional;
         ESP_LOGW(TAG, "could not save pairing confirmation: %s", esp_err_to_name(saved));
     }
     return saved;
 }
 
-static bool status_json(const app_status_t *heat, const wifi_manager_status_t *wifi,
-                        const firebase_command_status_t *channel, char *body, size_t capacity)
+static uint64_t monitor_recovery_until(const printer_control_status_t *printer, uint64_t now)
 {
-    printer_control_status_t printer;
-    printer_control_get_status(&printer);
+    const printer_monitor_status_t *monitor = &printer->monitor;
+    return monitor->phase != PRINTER_MONITOR_OFF && monitor->hold == PRINTER_HOLD_NONE &&
+        (!printer->link.connected || !printer->link.state_known) && now < monitor->permit_until_ms &&
+        now < monitor->recovery_until_ms ? monitor->recovery_until_ms : 0;
+}
+
+static bool status_json(const app_status_t *heat, const wifi_manager_status_t *wifi,
+                        const firebase_command_status_t *channel, const printer_control_status_t *printer,
+                        uint64_t recovery_ms, char *body, size_t capacity)
+{
     firmware_status_t firmware;
     firmware_update_get_status(&firmware);
     const uint32_t heap_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -330,17 +337,23 @@ static bool status_json(const app_status_t *heat, const wifi_manager_status_t *w
         cJSON_AddBoolToObject(root, "temperatureValid", heat->temperature.valid) &&
         (!heat->temperature.valid || cJSON_AddNumberToObject(root, "temperatureC", heat->temperature.filtered_c)) &&
         cJSON_AddBoolToObject(root, "heatEnabled", heat->enabled) &&
-        cJSON_AddBoolToObject(root, "restorePending", heat->restore_pending) &&
         cJSON_AddBoolToObject(root, "heaterOn", heat->heater_on) &&
         cJSON_AddBoolToObject(root, "fanOn", heat->fan_on) &&
-        cJSON_AddBoolToObject(root, "printerConfigured", printer.configured) &&
-        cJSON_AddBoolToObject(root, "canMonitor", printer.can_monitor) &&
-        cJSON_AddBoolToObject(root, "printerConnected", printer.link.connected) &&
-        cJSON_AddBoolToObject(root, "printerStateKnown", printer.link.state_known) &&
-        cJSON_AddNumberToObject(root, "printerState", printer.link.state) &&
-        cJSON_AddNumberToObject(root, "monitorPhase", printer.monitor.phase) &&
+        cJSON_AddBoolToObject(root, "printerConfigured", printer->configured) &&
+        cJSON_AddBoolToObject(root, "canMonitor", printer->can_monitor) &&
+        cJSON_AddBoolToObject(root, "printerConnected", printer->link.connected) &&
+        cJSON_AddBoolToObject(root, "printerStateKnown", printer->link.state_known) &&
+        cJSON_AddNumberToObject(root, "printerState", printer->link.state) &&
+        cJSON_AddNumberToObject(root, "printerLinkFailure", printer->link.failure) &&
+        cJSON_AddNumberToObject(root, "monitorPhase", printer->monitor.phase) &&
+        cJSON_AddNumberToObject(root, "monitorHold", printer->monitor.hold) &&
+        cJSON_AddNumberToObject(root, "monitorEnd", printer->monitor.last_end) &&
+        cJSON_AddNumberToObject(root, "monitorWaitMs", (double)printer->wait_remaining_ms) &&
+        cJSON_AddNumberToObject(root, "monitorRecoveryMs", (double)recovery_ms) &&
 #ifdef CONFIG_P1S_FIREBASE_PUBLIC_RELEASE
         cJSON_AddBoolToObject(root, "canUpdate", true) &&
+#else
+        cJSON_AddBoolToObject(root, "canUpdate", false) &&
 #endif
         cJSON_AddNumberToObject(root, "updatePhase", firmware.phase) &&
         cJSON_AddNumberToObject(root, "updateResult", firmware.result) &&
@@ -349,6 +362,17 @@ static bool status_json(const app_status_t *heat, const wifi_manager_status_t *w
         cJSON_AddBoolToObject(root, "commandReady", channel->ready) &&
         cJSON_AddStringToObject(root, "sessionId", channel->session_id);
     if (status_ready) {
+        const char *key = strcmp(printer->reason, "unavailable") != 0
+            ? firebase_printer_config_public_key() : NULL;
+        cJSON *config = key ? cJSON_AddObjectToObject(root, "printerConfig") : NULL;
+        if (config && (!cJSON_AddStringToObject(config, "publicKey", key) ||
+                       !cJSON_AddBoolToObject(config, "enabled", printer->enabled) ||
+                       !cJSON_AddBoolToObject(config, "accessCodeSet", printer->access_code_set) ||
+                       !cJSON_AddStringToObject(config, "ipv4", printer->ipv4) ||
+                       !cJSON_AddStringToObject(config, "serial", printer->serial) ||
+                       !cJSON_AddNumberToObject(config, "revision", printer->config_revision))) {
+            cJSON_DeleteItemFromObjectCaseSensitive(root, "printerConfig");
+        }
         /* Heap reporting is optional if there is too little memory to add it. */
         cJSON *heap = cJSON_AddObjectToObject(root, "heap");
         if (heap && (!cJSON_AddNumberToObject(heap, "freeBytes", free_heap) ||
@@ -361,27 +385,38 @@ static bool status_json(const app_status_t *heat, const wifi_manager_status_t *w
     return written;
 }
 
-static esp_err_t upload_status(firebase_client_state_t *client, const app_status_t *heat,
-                               const wifi_manager_status_t *wifi, const firebase_command_status_t *channel)
+static esp_err_t upload_status(firebase_client_state_t *client, firebase_https_connection_t *uploader,
+                                const app_status_t *heat,
+                                const wifi_manager_status_t *wifi, const firebase_command_status_t *channel,
+                                const printer_control_status_t *printer, uint64_t recovery_until, uint64_t now)
 {
-    if (!status_json(heat, wifi, channel, client->body, sizeof(client->body))) return ESP_ERR_NO_MEM;
+    const uint64_t recovery_ms = recovery_until ? recovery_until - now : 0;
+    if (!status_json(heat, wifi, channel, printer, recovery_ms, client->body, sizeof(client->body)))
+        return ESP_ERR_NO_MEM;
     (void) snprintf(client->url, sizeof(client->url), "%s/devices/%s/latest.json?auth=%s&print=silent",
                     DATABASE_URL, client->session.uid, client->id_token);
     int status;
-    const esp_err_t err = firebase_https_request(HTTP_METHOD_PUT, client->url, JSON_TYPE, client->body,
-                                                NULL, 0, &status);
+    const esp_err_t err = firebase_https_put(uploader, client->url, client->body,
+                                           client->wifi_generation, &status);
     if (err != ESP_OK) return err;
     if (status == 401) client->refresh_at = 0;
     if (status != 204) return ESP_ERR_INVALID_RESPONSE;
     client->next_status_at = now_ms() + STATUS_INTERVAL_MS;
     client->uploaded_fault = heat->fault;
-    client->uploaded_restore_pending = heat->restore_pending;
+    client->uploaded_monitor_phase = printer->monitor.phase;
+    client->uploaded_monitor_hold = printer->monitor.hold;
+    client->uploaded_monitor_end = printer->monitor.last_end;
+    client->uploaded_recovery_until_ms = recovery_until;
+    client->uploaded_printer_connected = printer->link.connected;
+    client->uploaded_printer_state_known = printer->link.state_known;
+    client->uploaded_printer_failure = printer->link.failure;
     client->uploaded_channel = *channel;
     client->uploaded = true;
     return ESP_OK;
 }
 
-static void upload_status_if_due(firebase_client_state_t *client, const wifi_manager_status_t *wifi)
+static void upload_status_if_due(firebase_client_state_t *client, firebase_https_connection_t *uploader,
+                                 const wifi_manager_status_t *wifi)
 {
     const uint64_t now = now_ms();
     if (now < client->status_retry_at) return;
@@ -390,23 +425,34 @@ static void upload_status_if_due(firebase_client_state_t *client, const wifi_man
     firebase_commands_get_status(&channel);
     app_status_t heat;
     app_runtime_get_status(&heat);
+    printer_control_status_t printer;
+    printer_control_get_status(&printer);
+    const uint64_t snapshot_at = now_ms();
+    const uint64_t recovery_until = monitor_recovery_until(&printer, snapshot_at);
     if (client->uploaded && now < client->next_status_at && client->uploaded_fault == heat.fault &&
-        client->uploaded_restore_pending == heat.restore_pending &&
+        client->uploaded_monitor_phase == printer.monitor.phase &&
+        client->uploaded_monitor_hold == printer.monitor.hold &&
+        client->uploaded_monitor_end == printer.monitor.last_end &&
+        client->uploaded_recovery_until_ms == recovery_until &&
+        client->uploaded_printer_connected == printer.link.connected &&
+        client->uploaded_printer_state_known == printer.link.state_known &&
+        client->uploaded_printer_failure == printer.link.failure &&
         channel.ready == client->uploaded_channel.ready &&
         strcmp(channel.session_id, client->uploaded_channel.session_id) == 0) {
         return;
     }
-    if (upload_status(client, &heat, wifi, &channel) == ESP_OK) {
+    if (upload_status(client, uploader, &heat, wifi, &channel, &printer, recovery_until, snapshot_at) == ESP_OK) {
         client->status_retry_at = 0;
         client->status_failures = 0;
         return;
     }
     client->uploaded = false;
-    client->status_retry_at = now_ms() + wifi_manager_backoff_ms(client->status_failures);
+    const uint32_t delay_ms = wifi_manager_backoff_ms(client->status_failures);
+    client->status_retry_at = now_ms() + (delay_ms < STATUS_INTERVAL_MS ? delay_ms : STATUS_INTERVAL_MS);
     if (client->status_failures < 4U) ++client->status_failures;
 }
 
-static esp_err_t upload_result(firebase_client_state_t *client)
+static esp_err_t upload_result(firebase_client_state_t *client, firebase_https_connection_t *uploader)
 {
     firebase_command_result_t result;
     if (!firebase_commands_peek_result(&result)) return ESP_OK;
@@ -424,8 +470,8 @@ static esp_err_t upload_result(firebase_client_state_t *client)
     (void) snprintf(client->url, sizeof(client->url), "%s/devices/%s/results/%s.json?auth=%s&print=silent",
                     DATABASE_URL, client->session.uid, result.id, client->id_token);
     int status;
-    const esp_err_t err = firebase_https_request(HTTP_METHOD_PUT, client->url, JSON_TYPE, client->body,
-                                                NULL, 0, &status);
+    const esp_err_t err = firebase_https_put(uploader, client->url, client->body,
+                                           client->wifi_generation, &status);
     if (err != ESP_OK) return err;
     const firebase_result_upload_action_t action = firebase_result_upload_action(status, client->result_requested_refresh);
     if (action == FIREBASE_RESULT_REFRESH_AUTH) {
@@ -503,16 +549,53 @@ static esp_err_t cloud_tick(firebase_client_state_t *client, const wifi_manager_
         if (err != ESP_OK) return err;
     }
     firebase_commands_set_auth(client->session.uid, client->id_token);
-    if (now_ms() >= client->result_retry_at && upload_result(client) != ESP_OK) {
+    firebase_https_connection_t uploader = {0};
+    if (now_ms() >= client->result_retry_at && upload_result(client, &uploader) != ESP_OK) {
         client->result_retry_at = now_ms() + RESULT_RETRY_MS;
     }
-    upload_status_if_due(client, wifi);
-    /* A legacy enrollment continues serving commands while it registers its key. */
-    if (client->session.recovery_pending && now_ms() >= client->recovery_retry_at &&
-        finish_pairing(client) != ESP_OK) {
-        client->recovery_retry_at = now_ms() + RECOVERY_REGISTRATION_RETRY_MS;
-    }
+    upload_status_if_due(client, &uploader, wifi);
+    firebase_https_cleanup(&uploader);
     return ESP_OK;
+}
+
+static void cloud_step(firebase_client_state_t *client)
+{
+    wifi_manager_status_t wifi;
+    wifi_manager_get_status(&wifi);
+    uint32_t generation;
+    if (!wifi.connected || wifi.applying || !wifi_manager_connection_generation(&generation)) {
+        client->wifi_ready = false;
+        firebase_commands_set_auth(client->session.uid, NULL);
+        return;
+    }
+    /* A disconnect can start and end while an HTTPS request is in progress. */
+    if (!client->wifi_ready || client->wifi_generation != generation) {
+        client->wifi_ready = true;
+        client->wifi_generation = generation;
+        client->uploaded = false;
+        client->status_retry_at = 0;
+        client->result_retry_at = 0;
+        client->retry_at = 0;
+        client->clock_retry_at = 0;
+        client->failures = 0;
+        client->status_failures = 0;
+        firebase_commands_network_ready();
+    }
+    uint64_t now = now_ms();
+    if (now < client->retry_at) return;
+
+    const esp_err_t err = cloud_tick(client, &wifi, now);
+    now = now_ms();
+    if (client->account_disabled) {
+        client->retry_at = now + ACCOUNT_DISABLED_RETRY_MS;
+    } else if (err == ESP_OK) {
+        client->failures = 0;
+        client->retry_at = has_session(client) ? now : now + PAIR_POLL_MS;
+    } else {
+        client->retry_at = now + wifi_manager_backoff_ms(client->failures);
+        if (client->failures < 4U) ++client->failures;
+    }
+    publish_pairing(client);
 }
 
 static void cloud_task(void *arg)
@@ -523,32 +606,7 @@ static void cloud_task(void *arg)
     publish_pairing(client);
     wifi_manager_set_setup_portal(start_portal, setup_portal_stop);
     for (;;) {
-        wifi_manager_status_t wifi;
-        wifi_manager_get_status(&wifi);
-        uint64_t now = now_ms();
-        if (!wifi.connected || wifi.applying) {
-            firebase_commands_set_auth(client->session.uid, NULL);
-            client->uploaded = false;
-            client->status_retry_at = 0;
-            client->result_retry_at = 0;
-            client->retry_at = 0;
-            client->clock_retry_at = 0;
-            client->failures = 0;
-            client->status_failures = 0;
-        } else if (now >= client->retry_at) {
-            const esp_err_t err = cloud_tick(client, &wifi, now);
-            now = now_ms();
-            if (client->account_disabled) {
-                client->retry_at = now + ACCOUNT_DISABLED_RETRY_MS;
-            } else if (err == ESP_OK) {
-                client->failures = 0;
-                client->retry_at = has_session(client) ? now : now + PAIR_POLL_MS;
-            } else {
-                client->retry_at = now + wifi_manager_backoff_ms(client->failures);
-                if (client->failures < 4U) ++client->failures;
-            }
-            publish_pairing(client);
-        }
+        cloud_step(client);
         vTaskDelay(pdMS_TO_TICKS(250));
     }
 }

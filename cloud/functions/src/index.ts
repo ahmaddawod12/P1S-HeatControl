@@ -97,10 +97,17 @@ export const issueCommand = onCall(options, async request => {
   switch (outcome.error) {
     case 'superseded': throw new HttpsError('failed-precondition', 'Disable heat superseded this command.');
     case 'stale-session': throw new HttpsError('failed-precondition', 'The controller session changed. Refresh the dashboard and try again.');
+    case 'pilot-firmware': throw new HttpsError('failed-precondition', 'Pilot firmware supports Disable heat. Install Version 1 to use the other controls.');
     case 'restart-range': throw new HttpsError('failed-precondition',
-      'Choose a restart temperature 0.5 to 20 °C below the current target on a controller that supports this setting.');
+      'Choose a restart temperature 0.5 to 20 °C below the current target.');
     case 'update-unavailable': throw new HttpsError('failed-precondition',
       'Firmware updates require an idle controller with heating and Monitor P1S off.');
+    case 'printer-config-unavailable': throw new HttpsError('failed-precondition',
+      'Printer configuration is currently unavailable on the controller.');
+    case 'printer-settings-changed': throw new HttpsError('failed-precondition',
+      'Printer settings changed. Reopen Configure printer and try again.');
+    case 'printer-code-required': throw new HttpsError('failed-precondition',
+      'Enter the LAN access code for this printer serial number.');
     case 'offline': throw new HttpsError('failed-precondition', 'The controller is not ready for commands.');
     case 'queue-full': throw new HttpsError('resource-exhausted', 'The controller is still processing commands.');
     case 'reused-request': throw new HttpsError('already-exists', 'This request ID was used with a different command.');

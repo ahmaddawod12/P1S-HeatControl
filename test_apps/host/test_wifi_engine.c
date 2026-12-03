@@ -62,10 +62,44 @@ static void three_setup_modes(void)
 
     wifi_engine_disconnected(&e, WIFI_RESULT_NO_NETWORK, 201000);
     wifi_engine_tick(&e, 201000, true, &o);
-    assert(e.status.ap_active && f.ap_calls == 3);
+    assert(!e.status.ap_active && f.ap_calls == 2 && f.connects == 1);
     assert(wifi_setup_mode(e.status.connected, true) == WIFI_SETUP_NETWORK);
-    wifi_engine_connected(&e, old.ssid, "10.0.0.22", -50);
     wifi_engine_tick(&e, 202000, true, &o);
+    assert(!e.status.ap_active && f.connects == 2);
+    wifi_engine_connected(&e, old.ssid, "10.0.0.22", -50);
+    wifi_engine_tick(&e, 203000, true, &o);
+    assert(e.status.connected && !e.status.ap_active && f.ap_calls == 2);
+}
+
+static void flapping_connection_keeps_fallback_until_stable(void)
+{
+    fixture_t f = {0};
+    wifi_engine_t e;
+    const wifi_engine_ops_t o = ops(&f);
+    wifi_engine_init(&e, &old, ESP_OK, 0);
+    wifi_engine_tick(&e, 0, true, &o);
+    wifi_engine_connected(&e, old.ssid, "10.0.0.22", -50);
+    wifi_engine_tick(&e, 100, true, &o);
+    assert(!e.status.ap_active && f.ap_calls == 2);
+
+    wifi_engine_disconnected(&e, WIFI_RESULT_DRIVER_FAILED, 1000);
+    wifi_engine_connected(&e, old.ssid, "10.0.0.22", -50);
+    wifi_engine_tick(&e, 4000, true, &o);
+    wifi_engine_disconnected(&e, WIFI_RESULT_DRIVER_FAILED, 7000);
+    wifi_engine_tick(&e, 10999, true, &o);
+    assert(!e.status.ap_active);
+    wifi_engine_tick(&e, 11000, true, &o);
+    assert(e.status.ap_active && f.ap_calls == 3);
+
+    wifi_engine_connected(&e, old.ssid, "10.0.0.22", -50);
+    wifi_engine_tick(&e, 12000, true, &o);
+    wifi_engine_disconnected(&e, WIFI_RESULT_DRIVER_FAILED, 20000);
+    wifi_engine_tick(&e, 20000, true, &o);
+    wifi_engine_connected(&e, old.ssid, "10.0.0.22", -50);
+    wifi_engine_tick(&e, 21000, true, &o);
+    wifi_engine_tick(&e, 30999, true, &o);
+    assert(e.status.ap_active && f.ap_calls == 3);
+    wifi_engine_tick(&e, 31000, true, &o);
     assert(!e.status.ap_active && f.ap_calls == 4);
 }
 static void exact_replacement_and_stale_ip(void)
@@ -151,6 +185,7 @@ static void deferred_close_is_not_failure_and_failed_close_recovers_promptly(voi
 int main(void)
 {
     no_credentials_and_storage_error(); three_setup_modes();
+    flapping_connection_keeps_fallback_until_stable();
     exact_replacement_and_stale_ip();
     failed_ap_or_commit_keeps_old_configuration();
     wrong_network_and_driver_error_remain_recoverable(); ap_failure_is_retried_with_a_delay();

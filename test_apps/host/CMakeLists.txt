@@ -22,7 +22,8 @@ add_executable(test_printer_link test_printer_link.c host_freertos.c
     "${CMAKE_CURRENT_LIST_DIR}/../../components/printer_link/printer_transport.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../components/printer_link/printer_report.c"
     "${CMAKE_CURRENT_LIST_DIR}/../../components/printer_control/printer_monitor.c")
-target_compile_definitions(test_printer_link PRIVATE PRINTER_CA_HOST_TEST=1 HOST_FREERTOS_NO_TIMER=1)
+target_compile_definitions(test_printer_link PRIVATE
+    PRINTER_CA_HOST_TEST=1 HOST_FREERTOS_NO_TIMER=1)
 target_include_directories(test_printer_link PRIVATE printer_stubs stubs
     "${CMAKE_CURRENT_LIST_DIR}/../../components/printer_link"
     "${CMAKE_CURRENT_LIST_DIR}/../../components/printer_link/include"
@@ -31,7 +32,14 @@ target_include_directories(test_printer_link PRIVATE printer_stubs stubs
 target_compile_options(test_printer_link PRIVATE -Wall -Wextra -Werror -pedantic)
 target_link_libraries(test_printer_link PRIVATE pthread m)
 foreach(link_case first_connect connect_timeout subscribe_timeout subscribe_rejected client_id known_state reconnect_waits_for_report report_without_state malformed burst reconnect_counter disconnect network_ap network_got_ip network_lost_ip waiting_burst watching_burst completed_unknown completed_reconnect prior_completion pending_completion unknown_recovery
-    started_disconnect started_unknown started_malformed)
+    started_disconnect started_unknown started_malformed reconnect_job_id fresh_watch_job_id
+    fresh_watch_hidden_job_change fresh_watch_job_id_before_loss fresh_watch_job_id_after_loss
+    hidden_unknown hidden_report_silence waiting_job_id_recovery
+    pushall_reconnect recovery_report_during_reconnect pushall_backoff pushall_backoff_after_disconnect
+    pushall_queue_failure pushall_job_id_queue_failure pushall_new_printer mqtt_error remaining_time
+    remaining_time_loss_burst remaining_time_loss_before_id remaining_time_loss_missing_id
+    remaining_time_loss_prepare remaining_time_loss_history
+    wait_start_before_deadline wait_start_after_deadline report_silence late_delta)
     add_test(NAME printer_link_${link_case} COMMAND test_printer_link ${link_case})
 endforeach()
 
@@ -236,6 +244,8 @@ add_executable(test_firebase_https test_firebase_https.c
     "${CMAKE_CURRENT_LIST_DIR}/../../components/firebase_client/firebase_https.c")
 target_include_directories(test_firebase_https PRIVATE firebase_stubs printer_stubs stubs
     "${CMAKE_CURRENT_LIST_DIR}/../../components/app_types/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../components/device_config/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../components/wifi_manager/include"
     "${CMAKE_CURRENT_LIST_DIR}/../../components/firebase_client")
 target_compile_definitions(test_firebase_https PRIVATE CONFIG_P1S_FIREBASE_ENABLED=1)
 target_compile_options(test_firebase_https PRIVATE -Wall -Wextra -Werror -pedantic)
@@ -288,6 +298,7 @@ target_link_libraries(test_firebase_commands PRIVATE pthread m)
 add_test(NAME firebase_commands COMMAND test_firebase_commands)
 add_test(NAME firebase_command_backpressure COMMAND test_firebase_commands backpressure)
 add_test(NAME firebase_monitor_stop_session COMMAND test_firebase_commands monitor_stop_session)
+add_test(NAME firebase_printer_config_session COMMAND test_firebase_commands printer_config_session)
 add_test(NAME firebase_disable_token_renewal COMMAND test_firebase_commands token_renewal)
 add_test(NAME firebase_disable_stream_reconnect COMMAND test_firebase_commands stream_reconnect)
 add_test(NAME firebase_disable_wifi_disconnect COMMAND test_firebase_commands wifi_disconnect)
@@ -297,6 +308,7 @@ add_test(NAME firebase_initial_snapshot_timeout COMMAND test_firebase_commands i
 add_test(NAME firebase_disable_with_readings_only COMMAND test_firebase_commands readings_only)
 add_test(NAME firebase_enable_wifi_loss COMMAND test_firebase_commands enable_wifi_loss)
 add_test(NAME firebase_enable_wifi_reconnect COMMAND test_firebase_commands enable_wifi_reconnect)
+add_test(NAME firebase_enable_stream_revocation COMMAND test_firebase_commands stream_revocation)
 add_test(NAME firebase_restart_setting COMMAND test_firebase_commands restart_setting)
 add_test(NAME firebase_firmware_update COMMAND test_firebase_commands firmware_update)
 
@@ -316,7 +328,6 @@ target_include_directories(test_runtime_maintenance PRIVATE stubs
 target_compile_options(test_runtime_maintenance PRIVATE -Wall -Wextra -Werror -pedantic)
 target_link_libraries(test_runtime_maintenance PRIVATE pthread m)
 add_test(NAME runtime_maintenance COMMAND test_runtime_maintenance)
-add_test(NAME runtime_legacy_mode_lockout COMMAND test_runtime_maintenance legacy_mode_lockout)
 add_test(NAME runtime_startup_storage_lockout COMMAND test_runtime_maintenance startup_storage_lockout)
 add_test(NAME runtime_durable_lockout_ack COMMAND test_runtime_maintenance durable_lockout_ack)
 add_test(NAME runtime_zero_target_relay_failure COMMAND test_runtime_maintenance zero_target_relay_failure)
@@ -348,8 +359,8 @@ add_test(NAME runtime_remote_disable_contention COMMAND test_runtime_maintenance
 add_test(NAME runtime_remote_monitor_deadline COMMAND test_runtime_maintenance remote_monitor_deadline)
 add_test(NAME runtime_remote_monitor_cancel COMMAND test_runtime_maintenance remote_monitor_cancel)
 add_test(NAME runtime_remote_monitor_expiry COMMAND test_runtime_maintenance remote_monitor_expiry)
-foreach(monitor_case requires permit disable disable_enable end maintenance stale_end pending_end
-    recovery recovery_cancel save_failure save_expiry save_pause)
+foreach(monitor_case requires begin_link_loss permit disable disable_enable end maintenance stale_end pending_end
+    recovery recovery_cancel save_failure save_expiry save_pause save_renew_expiry save_link_loss save_recovery_link_change)
     add_test(NAME runtime_monitor_${monitor_case}
         COMMAND test_runtime_maintenance monitor_${monitor_case})
 endforeach()

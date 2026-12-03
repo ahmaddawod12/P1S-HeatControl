@@ -1,13 +1,13 @@
 #pragma once
-/* Monitor P1S: turns printer gcode_state into "heat allowed" and end decisions.
- * Pure logic; see docs/superpowers/specs/2026-11-07-monitor-p1s-design.md. */
+/* Monitor P1S uses the printer's gcode_state to decide when heating is allowed. */
 #include "printer_types.h"
 
 #define PRINTER_MONITOR_WAIT_MS 3600000ULL    /* no print started → end */
-#define PRINTER_MONITOR_SILENCE_MS 300000ULL  /* active print, no report → lost */
+#define PRINTER_MONITOR_RECOVERY_MS 300000ULL /* heat during unavailable state */
 #define PRINTER_MONITOR_PERMIT_MS 5000ULL     /* runtime heat permit length */
 
 void printer_monitor_init(printer_monitor_status_t *m);
+bool printer_monitor_state_available(const printer_link_status_t *link);
 /* False when already on, disconnected or the printer state is unknown. */
 bool printer_monitor_start(printer_monitor_status_t *m,
                            const printer_link_status_t *link, uint64_t now_ms);

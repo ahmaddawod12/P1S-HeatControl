@@ -3,17 +3,44 @@
 #include "esp_timer.h"
 #include "printer_control.h"
 #include "printer_link.h"
+#include "printer_monitor.h"
+#include <string.h>
 static void heat(app_status_t *out, void *c) {
   (void)c;
   app_runtime_get_status(out);
 }
-static esp_err_t begin(printer_monitor_phase_t phase, uint64_t until, uint64_t deadline, void *c) {
-  (void)c;
-  return app_runtime_monitor_begin_until(phase, until, deadline);
+static bool permit_link_is_current(const void *ctx) {
+  const printer_link_status_t *expected = ctx;
+  printer_link_status_t current;
+  printer_link_get_status(&current);
+  const bool state_available = printer_monitor_state_available(expected);
+  if (printer_monitor_state_available(&current) != state_available ||
+      current.started_prints != expected->started_prints ||
+      current.completed_prints != expected->completed_prints ||
+      current.last_job_change_from_report != expected->last_job_change_from_report ||
+      current.print_state_losses != expected->print_state_losses ||
+      current.job_id_current != expected->job_id_current ||
+      strcmp(current.job_id, expected->job_id))
+    return false;
+  if (state_available)
+    return current.connection_epoch == expected->connection_epoch &&
+           current.state == expected->state;
+  return current.last_known_state == expected->last_known_state &&
+         current.has_estimated_finish == expected->has_estimated_finish &&
+         (!current.has_estimated_finish || current.estimated_finish_ms == expected->estimated_finish_ms);
 }
-static esp_err_t permit(printer_monitor_phase_t phase, uint64_t until, void *c) {
+static esp_err_t begin(printer_monitor_phase_t phase, uint64_t until, uint64_t deadline,
+                       const printer_link_status_t *link, void *c) {
   (void)c;
-  return app_runtime_monitor_permit(phase, until);
+  return app_runtime_monitor_begin_if_current(phase, until, deadline,
+                                             permit_link_is_current, link);
+}
+static esp_err_t permit(printer_monitor_phase_t phase, uint64_t until,
+                       const printer_link_status_t *link, void *c) {
+  (void)c;
+  if (printer_monitor_state_available(link))
+    return app_runtime_monitor_permit_if_current(phase, until, permit_link_is_current, link);
+  return app_runtime_monitor_renew_if_current(phase, until, permit_link_is_current, link);
 }
 static esp_err_t suspend_recovery(void *c) {
   (void)c;

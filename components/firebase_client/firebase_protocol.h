@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "app_types.h"
+#include "printer_types.h"
 
 #define FIREBASE_UID_BYTES 129U
 #define FIREBASE_ID_TOKEN_BYTES 2048U
@@ -18,6 +19,8 @@
 #define FIREBASE_COMMAND_SESSION_PREFIX_LEN 24U
 #define FIREBASE_COMMAND_BATCH_MAX 12U
 #define FIREBASE_SSE_FRAME_BYTES 6144U
+#define FIREBASE_PRINTER_PUBLIC_KEY_BYTES 89U
+#define FIREBASE_PRINTER_SEALED_CODE_BYTES 213U
 
 typedef struct {
     char id_token[FIREBASE_ID_TOKEN_BYTES];
@@ -46,14 +49,25 @@ typedef enum {
     FIREBASE_COMMAND_MONITOR_STOP,
     FIREBASE_COMMAND_SET_RESTART,
     FIREBASE_COMMAND_FIRMWARE_UPDATE,
+    FIREBASE_COMMAND_CONFIGURE_PRINTER,
 } firebase_command_type_t;
+
+typedef struct {
+    uint32_t expected_revision;
+    bool enabled;
+    char ipv4[PRINTER_IPV4_BYTES], serial[PRINTER_SERIAL_BYTES];
+    char sealed_access_code[FIREBASE_PRINTER_SEALED_CODE_BYTES];
+} firebase_printer_config_t;
 
 typedef struct {
     char id[FIREBASE_COMMAND_ID_BYTES];
     firebase_command_type_t type;
     uint32_t sequence;
     uint64_t issued_ms, expires_ms;
-    float value;
+    union {
+        float value;
+        firebase_printer_config_t printer_config;
+    };
 } firebase_command_t;
 
 typedef struct {

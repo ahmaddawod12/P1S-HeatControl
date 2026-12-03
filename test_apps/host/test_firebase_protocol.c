@@ -105,6 +105,30 @@ static void test_commands(void)
     assert(count == 0);
 }
 
+static void test_printer_config_command(void)
+{
+    const char *const options[] = {",\"expectedRevision\":4294967295", "", ",\"expectedRevision\":-1",
+        ",\"expectedRevision\":1.5", ",\"expectedRevision\":4294967296",
+        ",\"expectedRevision\":7,\"sealedAccessCode\":\"invalid\"", ",\"expectedRevision\":7,\"accessCode\":\"plaintext\""};
+    firebase_command_t values[FIREBASE_COMMAND_BATCH_MAX];
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); ++i) {
+        char body[400];
+        snprintf(body, sizeof(body), "{\"path\":\"/configure\",\"data\":{\"id\":\"configure\","
+                 "\"sessionId\":\"session-1\",\"sequence\":1,\"type\":\"printer.configure\","
+                 "\"issuedAt\":1750000000000,\"expiresAt\":1750000030000,"
+                 "\"payload\":{\"enabled\":true,\"ipv4\":\"192.168.1.40\",\"serial\":\"P1S123\"%s}}}", options[i]);
+        size_t count;
+        bool snapshot;
+        assert(firebase_parse_command_batch(body, "session-1", &snapshot, values, &count));
+        assert(!snapshot && count == (i == 0 ? 1U : 0U));
+        if (!count) continue;
+        assert(values[0].type == FIREBASE_COMMAND_CONFIGURE_PRINTER && values[0].printer_config.enabled);
+        assert(values[0].printer_config.expected_revision == UINT32_MAX);
+        assert(strcmp(values[0].printer_config.ipv4, "192.168.1.40") == 0);
+        assert(strcmp(values[0].printer_config.serial, "P1S123") == 0 && !values[0].printer_config.sealed_access_code[0]);
+    }
+}
+
 static bool check_event(const char *type, const char *data, void *context)
 {
     unsigned *received = context;
@@ -141,6 +165,7 @@ int main(void)
     test_tokens();
     test_urls();
     test_commands();
+    test_printer_config_command();
     test_stream();
     assert(strcmp(firebase_heat_state_name(HEAT_STATE_HEATING), "heating") == 0);
     assert(strcmp(firebase_heat_fault_name(HEAT_FAULT_OVERTEMP), "overtemperature") == 0);

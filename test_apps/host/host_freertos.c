@@ -2,6 +2,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
+#include "host_freertos.h"
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -15,6 +16,8 @@ struct host_queue { pthread_mutex_t lock; pthread_cond_t changed; unsigned capac
 static atomic_bool pause_control_queue, control_queue_paused;
 static _Atomic(QueueHandle_t) paused_control_queue;
 static atomic_bool early_reply_timeout;
+static _Thread_local unsigned releases_until_callback;
+static _Thread_local void (*semaphore_release_callback)(void);
 void host_control_queue_pause(bool paused) { atomic_store(&pause_control_queue, paused); }
 bool host_control_queue_is_paused(void) { return atomic_load(&control_queue_paused); }
 bool host_control_queue_has_command(void)
@@ -23,6 +26,11 @@ bool host_control_queue_has_command(void)
     return queue && uxQueueSpacesAvailable(queue) < queue->capacity;
 }
 void host_reply_queue_timeout_early(void) { atomic_store(&early_reply_timeout, true); }
+void host_after_semaphore_releases(unsigned count, void (*callback)(void))
+{
+    releases_until_callback = count;
+    semaphore_release_callback = callback;
+}
 static struct timespec deadline(TickType_t ticks)
 {
     struct timespec t; timespec_get(&t, TIME_UTC);
@@ -62,7 +70,18 @@ BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t ticks)
     s->count = 0; pthread_mutex_unlock(&s->lock); return pdTRUE;
 }
 BaseType_t xSemaphoreGive(SemaphoreHandle_t s)
-{ pthread_mutex_lock(&s->lock); s->count = 1; pthread_cond_signal(&s->changed); pthread_mutex_unlock(&s->lock); return pdTRUE; }
+{
+    pthread_mutex_lock(&s->lock);
+    s->count = 1;
+    pthread_cond_signal(&s->changed);
+    pthread_mutex_unlock(&s->lock);
+    if (semaphore_release_callback && --releases_until_callback == 0) {
+        void (*callback)(void) = semaphore_release_callback;
+        semaphore_release_callback = NULL;
+        callback();
+    }
+    return pdTRUE;
+}
 QueueHandle_t xQueueCreate(UBaseType_t capacity, UBaseType_t size)
 {
     QueueHandle_t q = calloc(1, sizeof(*q));

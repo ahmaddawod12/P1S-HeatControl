@@ -1,4 +1,4 @@
-/* Monitor P1S reads only print.gcode_state from push_status reports. */
+/* Monitor P1S reads the print state, job identity and optional time remaining. */
 #include "printer_report.h"
 #include <assert.h>
 #include <stdio.h>
@@ -25,11 +25,11 @@ static void each_gcode_state(void) {
     assert(r.has_state && r.state == cases[i].state);
   }
 }
-static void full_report_yields_only_state(void) {
+static void full_report_yields_state_and_remaining_time(void) {
   const char *pushall =
       "{\"print\":{\"command\":\"push_status\",\"msg\":0,\"sequence_id\":\"0\","
       "\"gcode_state\":\"RUNNING\",\"gcode_file\":\"job.3mf\","
-      "\"subtask_name\":\"part \\uD83D\\uDE80\",\"task_id\":\"123\","
+      "\"subtask_name\":\"part \\uD83D\\uDE80\",\"task_id\":\"123\",\"subtask_id\":\"70132\","
       "\"gcode_start_time\":\"1700000000\",\"mc_percent\":42,"
       "\"mc_remaining_time\":17,\"layer_num\":12,\"bed_temper\":60.5,"
       "\"nozzle_temper\":220,\"print_error\":0,\"hms\":[{\"attr\":1,\"code\":2}],"
@@ -39,13 +39,44 @@ static void full_report_yields_only_state(void) {
   printer_report_t r = {0};
   assert(parse(pushall, &r) == ESP_OK);
   assert(r.has_state && r.state == PRINTER_RUN_RUNNING);
+  assert(r.has_remaining_minutes && r.remaining_minutes == 17);
+  assert(r.has_job_id && strcmp(r.job_id, "70132") == 0);
 }
 static void report_without_state(void) {
   printer_report_t r = {.has_state = true, .state = PRINTER_RUN_PAUSED};
   assert(parse("{\"print\":{\"command\":\"push_status\",\"mc_percent\":43}}", &r) ==
          ESP_OK);
   assert(!r.has_state);
+  assert(!r.has_job_id && !r.job_id[0]);
   assert(parse("{\"print\":{\"bed_temper\":61}}", &r) == ESP_OK && !r.has_state);
+}
+static void unusable_job_ids_preserve_print_state(void) {
+  const char *unusable[] = {"null", "0", "123", "\"\"", "\"0\"", "\"0000\"", "\"-1\"", "\"bad/id\"",
+                           "\"12345678901234567890123456789012345678901234567890123456789012345\""};
+  for (size_t i = 0; i < sizeof(unusable) / sizeof(*unusable); ++i) {
+    char json[160];
+    snprintf(json, sizeof(json), "{\"print\":{\"gcode_state\":\"RUNNING\",\"subtask_id\":%s}}", unusable[i]);
+    printer_report_t r;
+    assert(parse(json, &r) == ESP_OK);
+    assert(r.has_state && r.state == PRINTER_RUN_RUNNING && r.has_job_id && !r.job_id[0]);
+  }
+}
+static void optional_remaining_time(void) {
+  printer_report_t r;
+  assert(parse("{\"print\":{\"mc_remaining_time\":0}}", &r) == ESP_OK);
+  assert(!r.has_state && r.has_remaining_minutes && r.remaining_minutes == 0);
+  assert(parse("{\"print\":{\"mc_remaining_time\":\"4\"}}", &r) == ESP_OK);
+  assert(!r.has_state && r.has_remaining_minutes && r.remaining_minutes == 4);
+
+  const char *unusable[] = {"null", "\"\"", "\"4x\"", "-1", "3.5", "4294967296"};
+  for (size_t i = 0; i < sizeof(unusable) / sizeof(*unusable); ++i) {
+    char json[128];
+    snprintf(json, sizeof(json),
+             "{\"print\":{\"mc_remaining_time\":%s,\"gcode_state\":\"RUNNING\"}}",
+             unusable[i]);
+    assert(parse(json, &r) == ESP_OK);
+    assert(r.has_state && r.state == PRINTER_RUN_RUNNING && !r.has_remaining_minutes);
+  }
 }
 static void other_messages_not_found(void) {
   printer_report_t r;
@@ -58,6 +89,7 @@ static void malformed_reports_rejected(void) {
   const char *bad[] = {
       "{\"print\":{\"command\":\"push_status\",\"gcode_state\":\"RUN",
       "{\"print\":{\"gcode_state\":\"PAUSE\",\"gcode_state\":\"RUNNING\"}}",
+      "{\"print\":{\"subtask_id\":\"70000\",\"subtask_id\":\"70001\"}}",
       "{\"print\":{\"gcode_state\":null}}",
       "{\"print\":{\"gcode_state\":3}}",
       "{\"print\":{\"mc_percent\":NaN}}",
@@ -162,8 +194,10 @@ static void maximum_size_frames_reassemble_repeatedly(void) {
 
 int main(void) {
   each_gcode_state();
-  full_report_yields_only_state();
+  full_report_yields_state_and_remaining_time();
   report_without_state();
+  unusable_job_ids_preserve_print_state();
+  optional_remaining_time();
   other_messages_not_found();
   malformed_reports_rejected();
   frames_reassemble();

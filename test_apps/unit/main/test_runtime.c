@@ -412,7 +412,7 @@ TEST_CASE("recovered settings corruption latches an NVS fault", "[runtime]")
     reset_nvs();
 
     nvs_handle_t handle;
-    TEST_ESP_OK(nvs_open("heat_cfg", NVS_READWRITE, &handle));
+    TEST_ESP_OK(nvs_open("p1s_heat_v1", NVS_READWRITE, &handle));
     const uint8_t malformed[] = {0x01, 0x02, 0x03};
     TEST_ESP_OK(nvs_set_blob(handle, "settings", malformed, sizeof(malformed)));
     TEST_ESP_OK(nvs_commit(handle));

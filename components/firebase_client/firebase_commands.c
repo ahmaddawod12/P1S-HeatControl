@@ -17,6 +17,7 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "firebase_https.h"
+#include "firebase_printer_config.h"
 #include "firmware_update.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -30,7 +31,8 @@
 #define STREAM_READ_TIMEOUT_MS 1500
 #define STREAM_IDLE_TIMEOUT_MS 60000U
 #define STREAM_TASK_STACK 8192U
-#define COMMAND_TASK_STACK 4096U
+/* Printer setup performs ECDH and AES-GCM decryption on this task. */
+#define COMMAND_TASK_STACK 8192U
 #define DISABLE_TASK_STACK 3072U
 #define COMMAND_QUEUE_DEPTH 8U
 #define RESULT_QUEUE_DEPTH 12U
@@ -64,7 +66,8 @@ typedef struct {
 typedef struct {
     unsigned generation;
     uint32_t wifi_generation, next_session_number;
-    bool ready;
+    bool snapshot_received, parse_failed;
+    int64_t startup_deadline_us;
     uint64_t last_activity_ms;
     uint32_t last_sequence;
     char seen[FIREBASE_COMMAND_BATCH_MAX][FIREBASE_COMMAND_ID_BYTES];
@@ -135,6 +138,11 @@ void firebase_commands_set_auth(const char *uid, const char *id_token)
     }
 }
 
+void firebase_commands_network_ready(void)
+{
+    if (s_stream_task) xTaskNotifyGive(s_stream_task);
+}
+
 void firebase_commands_get_status(firebase_command_status_t *out)
 {
     uint32_t wifi_generation;
@@ -170,7 +178,7 @@ static bool stream_current(const stream_context_t *stream)
 
 static void record_activity(stream_context_t *stream, uint64_t now)
 {
-    stream->ready = true;
+    stream->snapshot_received = true;
     stream->last_activity_ms = now;
     taskENTER_CRITICAL(&s_lock);
     if (stream->generation == s_generation) {
@@ -182,7 +190,7 @@ static void record_activity(stream_context_t *stream, uint64_t now)
     taskEXIT_CRITICAL(&s_lock);
 }
 
-static void close_channel(stream_context_t *stream)
+static void invalidate_stream_session(const stream_context_t *stream)
 {
     xSemaphoreTake(s_enable_commit_lock, portMAX_DELAY);
     taskENTER_CRITICAL(&s_lock);
@@ -191,7 +199,6 @@ static void close_channel(stream_context_t *stream)
     xSemaphoreGive(s_enable_commit_lock);
     xQueueReset(s_commands);
     xTaskNotifyGive(s_command_task);
-    stream->ready = false;
 }
 
 static void new_session(stream_context_t *stream)
@@ -260,6 +267,24 @@ static const app_runtime_enable_guard_t s_enable_guard = {
     .unlock_relay_start = unlock_relay_start,
 };
 
+static esp_err_t configure_printer(const firebase_printer_config_t *config, uint64_t deadline)
+{
+    uint32_t save_id;
+    const esp_err_t result = firebase_printer_config_request(config, deadline, &save_id);
+    if (result != ESP_OK) return result;
+
+    for (;;) {
+        printer_control_status_t printer;
+        printer_control_get_status(&printer);
+        if (printer.config_save_id == save_id && !printer.applying) {
+            if (strcmp(printer.config_result, "saved") == 0) return ESP_OK;
+            return strcmp(printer.config_result, "expired") == 0 ? ESP_ERR_TIMEOUT : ESP_FAIL;
+        }
+        if (monotonic_ms() >= deadline) return ESP_ERR_TIMEOUT;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
 static esp_err_t run_command(const firebase_command_t *command, uint64_t deadline, uint32_t enable_revision)
 {
     switch (command->type) {
@@ -273,6 +298,8 @@ static esp_err_t run_command(const firebase_command_t *command, uint64_t deadlin
     case FIREBASE_COMMAND_MONITOR_START: return printer_control_monitor_start_until(deadline);
     case FIREBASE_COMMAND_MONITOR_STOP:
         return printer_control_monitor_stop_until(deadline, &s_enable_guard, enable_revision);
+    case FIREBASE_COMMAND_CONFIGURE_PRINTER:
+        return configure_printer(&command->printer_config, deadline);
     case FIREBASE_COMMAND_FIRMWARE_UPDATE:
 #ifdef CONFIG_P1S_FIREBASE_PUBLIC_RELEASE
         if (monotonic_ms() >= deadline) return ESP_ERR_TIMEOUT;
@@ -343,6 +370,8 @@ static void apply_command(const queued_command_t *queued, firebase_command_resul
     /* A timeout can race an applied command's confirmation. */
     if (err == ESP_ERR_TIMEOUT) return;
     const char *reason = err == ESP_OK ? NULL :
+        err == ESP_ERR_INVALID_VERSION && queued->command.type == FIREBASE_COMMAND_CONFIGURE_PRINTER
+            ? "printer_settings_changed" :
         err == ESP_ERR_INVALID_ARG ? "invalid_payload" :
         err == ESP_ERR_NOT_ALLOWED ? "precondition" : "controller_error";
     report_command(queued, result, err == ESP_OK ? "applied" : "rejected", reason);
@@ -446,14 +475,14 @@ static bool handle_event(const char *event, const char *data, void *context)
         strcmp(event, "auth_revoked") == 0 || strcmp(event, "cancel") == 0) return false;
     const bool put = strcmp(event, "put") == 0;
     if (!put && strcmp(event, "patch") != 0) {
-        if (stream->ready && strcmp(event, "keep-alive") == 0) record_activity(stream, now);
+        if (stream->snapshot_received && strcmp(event, "keep-alive") == 0) record_activity(stream, now);
         return true;
     }
 
     bool root_snapshot;
     size_t count;
     if (!firebase_parse_command_batch(data, stream->session_id, &root_snapshot, stream->commands, &count)) return false;
-    const bool initial = !stream->ready;
+    const bool initial = !stream->snapshot_received;
     if (initial && !(put && root_snapshot)) return false;
     record_activity(stream, now);
     /* A newer Disable in a batch invalidates older requests. Queue it
@@ -497,6 +526,23 @@ static bool open_stream(firebase_https_connection_t *connection, stream_context_
     return false;
 }
 
+static esp_err_t on_stream_data(esp_http_client_event_t *event)
+{
+    if (event->event_id != HTTP_EVENT_ON_DATA || event->data_len <= 0 ||
+        esp_http_client_get_status_code(event->client) != 200) return ESP_OK;
+
+    stream_context_t *stream = event->user_data;
+    if (stream->parse_failed ||
+        (!stream->snapshot_received && esp_timer_get_time() >= stream->startup_deadline_us)) return ESP_OK;
+
+    /* The HTTP reader may wait to fill its buffer after delivering this fragment. */
+    if (!firebase_sse_feed(&stream->parser, event->data, (size_t)event->data_len, handle_event, stream)) {
+        stream->parse_failed = true;
+        if (stream->snapshot_received) invalidate_stream_session(stream);
+    }
+    return ESP_OK;
+}
+
 static bool listen_for_commands(stream_context_t *stream)
 {
     (void) snprintf(stream->url, sizeof(stream->url), "%s/devices/%s/commands.json?auth=%s",
@@ -505,28 +551,31 @@ static bool listen_for_commands(stream_context_t *stream)
     if (firebase_https_init(&connection, HTTP_METHOD_GET, stream->url, STREAM_STARTUP_TIMEOUT_MS) != ESP_OK) {
         return false;
     }
-    const int64_t startup_deadline_us = connection.deadline_us;
+    stream->startup_deadline_us = connection.deadline_us;
+    stream->last_activity_ms = monotonic_ms();
+    stream->snapshot_received = false;
+    stream->parse_failed = false;
     esp_http_client_handle_t http = connection.http;
-    if (esp_http_client_set_header(http, "Accept", "text/event-stream") == ESP_OK &&
+    if (esp_http_client_set_user_data(http, stream) == ESP_OK &&
+        esp_http_client_set_event_handler(http, on_stream_data) == ESP_OK &&
+        esp_http_client_set_header(http, "Accept", "text/event-stream") == ESP_OK &&
         open_stream(&connection, stream)) {
         char received[256];
-        stream->last_activity_ms = monotonic_ms();
-        while (stream_current(stream) && !activity_expired(stream->last_activity_ms, monotonic_ms())) {
+        while (!stream->parse_failed && stream_current(stream) &&
+               !activity_expired(stream->last_activity_ms, monotonic_ms())) {
             /* A connection is ready only after its first complete snapshot. */
             const int64_t now_us = esp_timer_get_time();
-            if (!stream->ready && now_us >= startup_deadline_us) break;
+            if (!stream->snapshot_received && now_us >= stream->startup_deadline_us) break;
             const int64_t read_deadline_us = now_us + STREAM_READ_TIMEOUT_MS * 1000LL;
-            connection.deadline_us = !stream->ready && startup_deadline_us < read_deadline_us
-                ? startup_deadline_us : read_deadline_us;
+            connection.deadline_us = !stream->snapshot_received && stream->startup_deadline_us < read_deadline_us
+                ? stream->startup_deadline_us : read_deadline_us;
             const int count = esp_http_client_read(http, received, sizeof(received));
-            if (count == -ESP_ERR_HTTP_EAGAIN) continue;
-            if (count <= 0 || !firebase_sse_feed(&stream->parser, received, (size_t) count, handle_event, stream)) break;
+            if (count <= 0 && count != -ESP_ERR_HTTP_EAGAIN) break;
         }
     }
-    const bool was_ready = stream->ready;
-    if (was_ready) close_channel(stream);
+    if (stream->snapshot_received && !stream->parse_failed) invalidate_stream_session(stream);
     firebase_https_cleanup(&connection);
-    return was_ready;
+    return stream->snapshot_received;
 }
 
 static void stream_task(void *arg)
@@ -535,6 +584,7 @@ static void stream_task(void *arg)
     size_t failures = 0;
     for (;;) {
         const unsigned previous_generation = stream->generation;
+        const uint32_t previous_wifi_generation = stream->wifi_generation;
         stream->parser.used = 0;
         stream->parser.line_start = 0;
         stream->last_sequence = 0;
@@ -549,6 +599,7 @@ static void stream_task(void *arg)
         if (previous_generation != stream->generation) failures = 0;
         if (stream->token[0]) {
             if (wifi_manager_connection_generation(&stream->wifi_generation)) {
+                if (previous_wifi_generation != stream->wifi_generation) failures = 0;
                 new_session(stream);
                 if (listen_for_commands(stream)) failures = 0;
             }
